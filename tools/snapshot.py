@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""Daily snapshot of Claude Code session usage.
+
+  snapshot.py plan    --state S              which sessions still need get_session
+  snapshot.py clone   --state S --repos DIR  fetch commit history (no file contents)
+  snapshot.py ingest  --state S --repos DIR --site DIR
+                                             update the private state, write the public
+                                             snapshot and the private dashboard data
+  snapshot.py leakcheck --state S            stop if any private name would be published
+
+The state file maps codes to real names. It is private: keep it out of this repository.
+"""
+import argparse
+import collections
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import common as c  # noqa: E402
+import validate  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+AUTOMATION, NO_REPO = "@automation", "@none"
+GAP_CAP_MIN = 180
+
+
+def load(path):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def save(path, doc, records=False):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        if records:
+            fh.write("[\n" + ",\n".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in doc) + "\n]\n")
+        else:
+            json.dump(doc, fh, ensure_ascii=False, indent=1)
+
+
+def norm_id(text):
+    return re.sub(r"^cse_", "session_", text)
+
+
+# ---------- reading this run's tool results ----------
+
+def listed_sessions(files):
+    """Rows of every list_sessions page. The tool answers with objects or with columns."""
+    rows, more = {}, None
+    for _, text in c.tool_results(files, {"list_sessions"}):
+        doc = c.first_json(text, '{"ccr"')
+        if not doc:
+            continue
+        page = doc["ccr"]
+        more = bool(page.get("has_more"))
+        for item in page.get("data") or []:
+            if isinstance(item, list):
+                item = dict(zip(page["columns"], item))
+            rows[item["id"]] = item
+    return rows, more
+
+
+def extra_ids(files, fetched):
+    """Sessions that list_sessions leaves out: the project coordinator and routine runs."""
+    coordinator, routines = set(), set()
+    for name, text in c.tool_results(files, {"resolve_project_session", "list_triggers"}):
+        if name == "resolve_project_session":
+            coordinator.update(re.findall(r'"session_id":\s*"(session_\w+)"', text))
+        else:
+            for run in re.findall(r'"last_run":\s*(\{[^{}]*\})', text):
+                routines.update(norm_id(x) for x in re.findall(r'"session_id":\s*"((?:session|cse)_\w+)"', run))
+    for session in fetched.values():
+        for relay in (session.get("external_metadata") or {}).get("hearth_routine_relays") or []:
+            if relay.get("routine_session_id"):
+                routines.add(norm_id(relay["routine_session_id"]))
+    return coordinator, routines - coordinator
+
+
+def needed(state, files, now):
+    fetched = c.sessions_from_transcripts(files)
+    listed, more = listed_sessions(files)
+    coordinator, routines = extra_ids(files, fetched)
+    known = state["sessions"]
+    want = []
+    for sid, row in listed.items():
+        old = known.get(sid)
+        if old is None or c.parse_time(row["updated_at"]) - c.parse_time(old["updated"]) >= timedelta(seconds=1):
+            want.append(sid)
+    want += [s for s in sorted(coordinator)]
+    recent = (now - timedelta(days=2)).isoformat()
+    want += [s for s in sorted(routines) if s not in known or known[s]["updated"] >= recent[:19]]
+    unique = list(dict.fromkeys(want))
+    return unique, fetched, listed, more, coordinator
+
+
+# ---------- projects ----------
+
+def project_code(state, repo):
+    for code, project in state["projects"].items():
+        if project["repo"].lower() == repo.lower():
+            return code
+    number = max([int(k[1:]) for k in state["projects"]] or [0]) + 1
+    code = f"P{number:02d}"
+    label = {AUTOMATION: "自動化與總管", NO_REPO: "未掛 repo"}.get(repo, repo.split("/")[-1])
+    state["projects"][code] = {"repo": repo, "label": label}
+    return code
+
+
+def session_kind(session, coordinator):
+    if session["id"] in coordinator or "hearth_routine_relays" in (session.get("external_metadata") or {}):
+        return "coordinator"
+    if session.get("origin") == "scheduled_trigger":
+        return "routine"
+    return "local" if session.get("environment_kind") == "bridge" else "cloud"
+
+
+def update_sessions(state, fetched, coordinator, at):
+    changed, anomalies = 0, []
+    for sid, session in fetched.items():
+        old = state["sessions"].get(sid)
+        if old and c.parse_time(session["updated_at"]) < c.parse_time(old["updated"]):
+            continue
+        kind = session_kind(session, coordinator)
+        if old:
+            entry = old
+        else:
+            repos = c.repos_of(session)
+            repo = repos[0] if repos else (AUTOMATION if kind in ("routine", "coordinator") else NO_REPO)
+            number = max([int(e["code"][1:]) for e in state["sessions"].values()] or [0]) + 1
+            entry = state["sessions"][sid] = {"code": f"S{number:03d}", "project": project_code(state, repo),
+                                              "status": "unavailable"}
+        context = session.get("session_context") or {}
+        entry.update({
+            "title": session.get("title") or "(無標題)", "kind": kind,
+            "model": (session.get("external_metadata") or {}).get("last_served_model") or context.get("model") or "",
+            "created": session["created_at"][:19] + "Z", "updated": session["updated_at"],
+            "summary": (session.get("post_turn_summary") or {}).get("recent_action") or entry.get("summary", ""),
+        })
+        usage = c.usage_of(session)
+        if not usage:
+            continue
+        past = state["history"].setdefault(sid, [])
+        if past and usage[4] < past[-1][5] - 0.01:
+            anomalies.append(entry["code"])
+        if not past or past[-1][1:] != usage:
+            past.append([at, *usage])
+            changed += 1
+        entry["status"] = "measured"
+    return changed, anomalies
+
+
+# ---------- commits ----------
+
+def clone_all(state, folder):
+    os.makedirs(folder, exist_ok=True)
+    failed = []
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    for code, project in state["projects"].items():
+        repo = project["repo"]
+        if repo.startswith("@") or project.get("host", "github.com") != "github.com":
+            continue
+        path = os.path.join(folder, code + ".git")
+        if os.path.isdir(path):
+            command = ["git", "-C", path, "fetch", "-q", "--prune", "origin", "+refs/heads/*:refs/heads/*"]
+        else:
+            command = ["git", "clone", "-q", "--bare", "--filter=tree:0", f"https://github.com/{repo}", path]
+        try:
+            ok = subprocess.run(command, env=env, capture_output=True, timeout=600).returncode == 0
+        except subprocess.TimeoutExpired:
+            ok = False
+        if not ok:
+            failed.append(repo)
+    return failed
+
+
+def read_commits(state, folder):
+    """One record per (project, subject): a rebase or a squash keeps the subject, so
+    copies of the same work on several branches count once."""
+    by_code = {}
+    for path in sorted(glob.glob(os.path.join(folder, "P*.git"))):
+        code = os.path.basename(path)[:-4]
+        text = subprocess.run(["git", "-C", path, "log", "--all", "--no-merges", "--format=%aI%x1f%s%x1f%b%x1e"],
+                              capture_output=True, text=True, errors="replace").stdout
+        seen = {}
+        for record in text.split("\x1e"):
+            parts = record.strip("\n").split("\x1f")
+            if len(parts) < 3:
+                continue
+            when, subject, body = parts
+            links = re.findall(r"session_[A-Za-z0-9]{20,}", body)
+            known = next((s for s in links if s in state["sessions"]), None)
+            if known:
+                who = "measured"
+            elif links:
+                who = "claude_elsewhere"
+            elif re.search(r"(?im)^co-authored-by:\s*claude", body):
+                who = "claude_unlinked"
+            else:
+                who = "unsigned"
+            title = re.sub(r"\s*\(#\d+\)$", "", subject).strip()
+            old = seen.get(title)
+            rank = ["measured", "claude_elsewhere", "claude_unlinked", "unsigned"]
+            if old is None or rank.index(who) < rank.index(old["w"]):
+                seen[title] = {"p": code, "s": state["sessions"][known]["code"] if known else "",
+                               "w": who, "d": when, "t": title, "k": c.classify(title, state["projects"][code].get("default_type"))}
+        by_code[code] = list(seen.values())
+    return by_code
+
+
+def spread_cost(state, commits):
+    """Split each session's measured cost over its commits by the time each one took.
+    Time is the gap since the previous commit, at most three hours. An estimate."""
+    groups = collections.defaultdict(list)
+    for item in commits:
+        item["e"] = 0
+        if item["s"]:
+            groups[item["s"]].append(item)
+    for sid, entry in state["sessions"].items():
+        items = sorted(groups.get(entry["code"], []), key=lambda x: c.parse_time(x["d"]))
+        cost = state["history"][sid][-1][5] if state["history"].get(sid) else 0
+        if not items or not cost:
+            continue
+        last, weights = c.parse_time(entry["created"]), []
+        for item in items:
+            now = c.parse_time(item["d"])
+            weights.append(min(max((now - last).total_seconds() / 60, 1), GAP_CAP_MIN))
+            last = now
+        for item, weight in zip(items, weights):
+            item["e"] = round(cost * weight / sum(weights), 4)
+            item["q"] = round(cost / len(items), 4)
+
+
+# ---------- outputs ----------
+
+def daily_deltas(state):
+    """Measured increase between two snapshots, by date in Taipei. The first snapshot of a
+    session is a starting balance, unless the session began after the previous run."""
+    runs = [r["at"] for r in state["runs"]]
+    out = collections.defaultdict(lambda: [0, 0.0])
+    for sid, rows in state["history"].items():
+        entry = state["sessions"][sid]
+        for i, row in enumerate(rows):
+            if i:
+                before = rows[i - 1]
+            else:
+                earlier = [r for r in runs if r < row[0]]
+                if not earlier or c.parse_time(entry["created"]) < c.parse_time(earlier[-1]):
+                    continue
+                before = [None, 0, 0, 0, 0, 0]
+            key = c.local_date(row[0]), entry["project"]
+            out[key][0] += sum(row[1:5]) - sum(before[1:5])
+            out[key][1] += row[5] - before[5]
+    return [{"date": d, "p": p, "tokens": t, "usd": round(u, 4)} for (d, p), (t, u) in sorted(out.items())]
+
+
+def public_snapshot(state, date, root=ROOT):
+    rows = []
+    for sid, entry in sorted(state["sessions"].items(), key=lambda x: x[1]["code"]):
+        past = state["history"].get(sid)
+        values = past[-1][1:] if past else ["", "", "", "", ""]
+        rows.append({"session": entry["code"], "project": entry["project"], "kind": entry["kind"],
+                     "status": entry["status"], **dict(zip(c.TOKENS, values[:4])),
+                     "cost_usd": f"{values[4]:.6f}" if past else ""})
+    path = os.path.join(root, "snapshots", date + ".csv")
+    c.write_csv(path, c.SNAPSHOT_FIELDS, rows)
+    return path
+
+
+def agent_reports(root=ROOT):
+    rows = []
+    for path in sorted(glob.glob(os.path.join(root, "reports", "*.csv"))):
+        if validate.check_report(path):
+            continue
+        name = os.path.splitext(os.path.basename(path))[0]
+        rows += [{**r, "reporter": name} for r in c.read_csv(path)]
+    return rows
+
+
+def cost_parts(state, entry, values):
+    """Split a measured cost into input, output, cache write and cache read. Cache writes have
+    two prices (short and long lifetime), so they are what remains after the other three. The
+    split is given only when that remainder fits between the two prices."""
+    price = next((v for k, v in state.get("prices", {}).items() if entry["model"].startswith(k)), None)
+    if not price or not values:
+        return None
+    fresh, out, write, read, cost = values
+    parts = [fresh * price["input"] / 1e6, out * price["output"] / 1e6, 0, read * price["cache_read"] / 1e6]
+    parts[2] = cost - sum(parts)
+    low, high = price["cache_write"]
+    if not low * write / 1e6 * 0.98 - 0.01 <= parts[2] <= high * write / 1e6 * 1.02 + 0.01:
+        return None
+    return [round(x, 4) for x in parts]
+
+
+def site_data(state, commits):
+    sessions = []
+    count = collections.Counter(x["s"] for x in commits if x["s"])
+    for sid, entry in state["sessions"].items():
+        past = state["history"].get(sid)
+        sessions.append({"code": entry["code"], "id": sid, "p": entry["project"], "title": entry["title"],
+                         "kind": entry["kind"], "status": entry["status"], "model": entry["model"],
+                         "created": entry["created"], "updated": entry["updated"][:19] + "Z",
+                         "note": entry.get("note", ""), "summary": entry.get("summary", ""),
+                         "commits": count.get(entry["code"], 0), "u": past[-1][1:] if past else None,
+                         "parts": cost_parts(state, entry, past[-1][1:] if past else None)})
+    return {"projects": [{"code": k, "label": v["label"], "repo": v["repo"]} for k, v in state["projects"].items()],
+            "sessions": sessions, "daily": daily_deltas(state), "runs": state["runs"][-60:],
+            "reports": agent_reports(), "stale_repos": state.get("stale_repos", [])}
+
+
+def private_words(state):
+    words = set()
+    for project in state["projects"].values():
+        if not project["repo"].startswith("@"):
+            words.update({project["repo"], project["repo"].split("/")[-1], project["label"]})
+    for sid, entry in state["sessions"].items():
+        words.update({sid, sid.split("_", 1)[-1], entry["title"]})
+    mine = set(state.get("public_words", []))
+    return {w for w in words if len(w) >= 4 and w.lower() not in {m.lower() for m in mine}}
+
+
+def leakcheck(state, root=ROOT):
+    names = subprocess.run(["git", "-C", root, "ls-files", "-co", "--exclude-standard"],
+                           capture_output=True, text=True).stdout.split("\n")
+    words = {w: re.compile(r"(?<![A-Za-z0-9])" + re.escape(w) + r"(?![A-Za-z0-9])", re.I) for w in private_words(state)}
+    found = []
+    for name in filter(None, names):
+        path = os.path.join(root, name)
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = name + "\n" + fh.read()
+        found += [f"{name}: contains a private name ({w[:3]}…)" for w, rx in words.items() if rx.search(text)]
+    return found
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("step", choices=["plan", "clone", "ingest", "leakcheck"])
+    parser.add_argument("--state", required=True)
+    parser.add_argument("--repos")
+    parser.add_argument("--site")
+    parser.add_argument("--logs")
+    args = parser.parse_args(argv)
+    state = load(args.state)
+    now = datetime.now(timezone.utc)
+
+    if args.step == "leakcheck":
+        found = leakcheck(state) + validate.check_tree()
+        print("\n".join(found) or "ok: nothing private in the public files")
+        sys.exit(1 if found else 0)
+
+    if args.step == "clone":
+        failed = clone_all(state, args.repos)
+        print("Could not read:", *failed, sep="\n  ") if failed else print("All repositories read.")
+        return
+
+    files = c.transcript_files(args.logs)
+    want, fetched, listed, more, coordinator = needed(state, files, now)
+    todo = [s for s in want if s not in fetched]
+    if args.step == "plan":
+        if not listed:
+            sys.exit("No list_sessions result found. Call list_sessions first.")
+        if more:
+            print("WARNING: the last list_sessions page had more rows. Read the next page, then plan again.")
+        print(f"{len(listed)} listed, {len(want)} new or changed, {len(todo)} still to fetch with get_session:")
+        print("\n".join(todo))
+        return
+
+    at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    changed, anomalies = update_sessions(state, fetched, coordinator, at)
+    code = {s: state["sessions"][s]["code"] for s in state["sessions"]}
+    state["runs"].append({"at": at, "listed": len(listed), "fetched": len(fetched), "changed": changed,
+                          "missing": [code.get(s, "new") for s in todo], "more_pages": bool(more),
+                          "anomalies": anomalies})
+    folder = args.site
+    old_path = os.path.join(folder, "commits.json")
+    commits = collections.defaultdict(list)
+    for item in load(old_path) if os.path.exists(old_path) else []:
+        commits[item["p"]].append(item)
+    fresh = read_commits(state, args.repos) if args.repos else {}
+    commits.update(fresh)
+    state["stale_repos"] = [k for k, v in state["projects"].items() if not v["repo"].startswith("@") and k not in fresh]
+    flat = [x for items in commits.values() for x in items]
+    spread_cost(state, flat)
+    flat.sort(key=lambda x: (x["p"], x["d"]))
+    save(old_path, flat, records=True)
+    save(os.path.join(folder, "data.json"), {"at": at, **site_data(state, flat)})
+    save(args.state, state)
+    path = public_snapshot(state, c.local_date(at))
+    print(f"{changed} sessions changed; missing {len(todo)}; anomalies {anomalies or 'none'}; {len(flat)} commits; wrote {path}")
+
+
+if __name__ == "__main__":
+    main()
