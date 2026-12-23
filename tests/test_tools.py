@@ -141,6 +141,23 @@ class Snapshot(unittest.TestCase):
             want, _, listed, more, _ = snapshot.needed(state, c.transcript_files(folder), now)
         self.assertEqual((want, len(listed), more), (["session_b", "session_c", "session_d"], 2, False))
 
+    def test_results_from_before_the_last_snapshot_are_not_used_again(self):
+        row = {"id": "session_a", "updated_at": "2026-01-02T00:00:00Z"}
+        rows = tool_call("1", "list_sessions", {"ccr": {"data": [row], "has_more": False}})
+        rows += tool_call("2", "get_session", {"ccr": session("session_a", 10, updated="2026-01-02T00:00:00Z")})
+        rows = [{**r, "timestamp": "2026-01-02T01:00:00.000Z"} for r in rows]
+        later = tool_call("3", "list_sessions", {"ccr": {"data": [{**row, "updated_at": "2026-01-03T00:00:00Z"}],
+                                                         "has_more": False}})
+        rows += [{**r, "timestamp": "2026-01-03T01:00:00.000Z"} for r in later]
+        state = self.state()
+        with tempfile.TemporaryDirectory() as folder:
+            write_lines(folder + "/x.jsonl", rows)
+            files = c.transcript_files(folder)
+            snapshot.update_sessions(state, c.sessions_from_transcripts(files), set(), "2026-01-02T02:00:00Z")
+            state["runs"].append({"at": "2026-01-02T02:00:00Z"})
+            want, fetched, listed, _, _ = snapshot.needed(state, files, c.parse_time("2026-01-03T02:00:00Z"))
+        self.assertEqual((want, fetched, len(listed)), (["session_a"], {}, 1))
+
     def test_cost_is_spread_by_time_and_a_task_card_passes_its_time_on(self):
         state = self.state()
         snapshot.update_sessions(state, {"session_a": session("session_a", 9)}, set(), "t")

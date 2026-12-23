@@ -52,10 +52,10 @@ def norm_id(text):
 
 # ---------- reading this run's tool results ----------
 
-def listed_sessions(files):
+def listed_sessions(files, since=None):
     """Rows of every list_sessions page. The tool answers with objects or with columns."""
     rows, more, complete = {}, False, False
-    for _, text in c.tool_results(files, {"list_sessions"}):
+    for _, text in c.tool_results(files, {"list_sessions"}, since):
         doc = c.first_json(text, '{"ccr"')
         if not doc:
             continue
@@ -69,10 +69,10 @@ def listed_sessions(files):
     return rows, more and not complete
 
 
-def extra_ids(files, fetched):
+def extra_ids(files, fetched, since=None):
     """Sessions that list_sessions leaves out: the project coordinator and routine runs."""
     coordinator, routines = set(), set()
-    for name, text in c.tool_results(files, {"resolve_project_session", "list_triggers"}):
+    for name, text in c.tool_results(files, {"resolve_project_session", "list_triggers"}, since):
         if name == "resolve_project_session":
             coordinator.update(re.findall(r'"session_id":\s*"(session_\w+)"', text))
         else:
@@ -86,10 +86,12 @@ def extra_ids(files, fetched):
 
 
 def needed(state, files, now):
-    fetched = c.sessions_from_transcripts(files)
-    listed, more = listed_sessions(files)
-    coordinator, routines = extra_ids(files, fetched)
+    since = state["runs"][-1]["at"] if state["runs"] else None
+    fetched = c.sessions_from_transcripts(files, since)
+    listed, more = listed_sessions(files, since)
+    coordinator, routines = extra_ids(files, fetched, since)
     known = state["sessions"]
+    coordinator |= {sid for sid, entry in known.items() if entry.get("kind") == "coordinator"}
     want = []
     for sid, row in listed.items():
         old = known.get(sid)
@@ -386,13 +388,15 @@ def main(argv=None):
     todo = [s for s in want if s not in fetched]
     if args.step == "plan":
         if not listed:
-            sys.exit("No list_sessions result found. Call list_sessions first.")
+            sys.exit("No list_sessions result since the last snapshot. Call list_sessions first.")
         if more:
             print("WARNING: the last list_sessions page had more rows. Read the next page, then plan again.")
         print(f"{len(listed)} listed, {len(want)} new or changed, {len(todo)} still to fetch with get_session:")
         print("\n".join(todo))
         return
 
+    if not listed:
+        sys.exit("No list_sessions result since the last snapshot. Nothing was written.")
     at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     changed, anomalies = update_sessions(state, fetched, coordinator, at)
     code = {s: state["sessions"][s]["code"] for s in state["sessions"]}

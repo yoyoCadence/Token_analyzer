@@ -45,20 +45,24 @@ def transcript_files(root=None):
     return sorted(glob.glob(os.path.join(root, "**", "*.jsonl"), recursive=True), key=os.path.getmtime)
 
 
-def tool_results(files, suffixes):
+def tool_results(files, suffixes, since=None):
     """Yield (tool name, result text) in order, for MCP tools whose name ends in a suffix.
 
     Numbers are taken from the raw tool result that the harness stored, so no model
-    ever retypes them.
+    ever retypes them. With since, results stored at or before that time are left out: a
+    conversation that takes the snapshot every day still holds the results of earlier days.
     """
     names = {}
+    start = parse_time(since) if since else None
     for path in files:
         with open(path, encoding="utf-8") as fh:
             for line in fh:
                 try:
-                    content = (json.loads(line).get("message") or {}).get("content")
+                    record = json.loads(line)
+                    content = (record.get("message") or {}).get("content")
                 except (json.JSONDecodeError, AttributeError):
                     continue
+                old = start and not (record.get("timestamp") and parse_time(record["timestamp"]) > start)
                 if not isinstance(content, list):
                     continue
                 for block in content:
@@ -69,7 +73,7 @@ def tool_results(files, suffixes):
                     elif block.get("type") == "tool_result":
                         name = names.get(block.get("tool_use_id"), "")
                         short = name.split("__")[-1]
-                        if name.startswith("mcp__") and short in suffixes:
+                        if name.startswith("mcp__") and short in suffixes and not old:
                             body = block.get("content")
                             if isinstance(body, list):
                                 body = "".join(b.get("text", "") for b in body if isinstance(b, dict))
@@ -86,10 +90,10 @@ def first_json(text, marker):
         return None
 
 
-def sessions_from_transcripts(files):
+def sessions_from_transcripts(files, since=None):
     """Latest get_session result per session id."""
     found = {}
-    for _, text in tool_results(files, {"get_session"}):
+    for _, text in tool_results(files, {"get_session"}, since):
         doc = first_json(text, '{"ccr"')
         if doc and isinstance(doc["ccr"], dict) and doc["ccr"].get("id"):
             found[doc["ccr"]["id"]] = doc["ccr"]
