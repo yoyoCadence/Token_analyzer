@@ -257,8 +257,9 @@ def spread_cost(state, commits):
 # ---------- outputs ----------
 
 def daily_deltas(state):
-    """Measured increase between two snapshots, by date in Taipei. The first snapshot of a
-    session is a starting balance, unless the session began after the previous run."""
+    """Measured increase between two snapshots, by date in Taipei. A snapshot taken before six
+    in the morning closes the day before. The first snapshot of a session is a starting
+    balance, unless the session began after the previous run."""
     runs = [r["at"] for r in state["runs"]]
     out = collections.defaultdict(lambda: [0, 0.0])
     for sid, rows in state["history"].items():
@@ -271,7 +272,8 @@ def daily_deltas(state):
                 if not earlier or c.parse_time(entry["created"]) < c.parse_time(earlier[-1]):
                     continue
                 before = [None, 0, 0, 0, 0, 0]
-            key = c.local_date(row[0]), entry["project"]
+            day = (c.parse_time(row[0]) - timedelta(hours=6)).isoformat()
+            key = c.local_date(day), entry["project"]
             out[key][0] += sum(row[1:5]) - sum(before[1:5])
             out[key][1] += row[5] - before[5]
     return [{"date": d, "p": p, "tokens": t, "usd": round(u, 4)} for (d, p), (t, u) in sorted(out.items())]

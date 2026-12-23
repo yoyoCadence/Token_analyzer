@@ -116,7 +116,7 @@ class Snapshot(unittest.TestCase):
         state["runs"].append({"at": "2026-01-02T01:00:00Z"})
         later = {"session_a": session("session_a", 14, updated="2026-01-03T00:00:00Z"),
                  "session_b": session("session_b", 3, created="2026-01-02T20:00:00Z", updated="2026-01-03T00:00:00Z")}
-        changed, odd = snapshot.update_sessions(state, later, set(), "2026-01-03T01:00:00Z")
+        changed, odd = snapshot.update_sessions(state, later, set(), "2026-01-03T21:17:00Z")  # 05:17 on the 4th
         self.assertEqual((changed, odd), (2, []))
         self.assertEqual([(d["date"], d["usd"]) for d in snapshot.daily_deltas(state)], [("2026-01-03", 7)])
 
