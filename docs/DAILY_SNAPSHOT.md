@@ -33,4 +33,6 @@
 7. 只提交 `snapshots/`，訊息用 `snapshot: 日期`，push 到 `main`。
 8. 把 `state.json`、`data.json`、`commits.json` 發布回私人看板頁。看板頁的 `index.html` 不用動。
 
+`state.json` 裡的 `report_key` 是各 agent 回報時用的對應金鑰，用來把 `reports/` 的編號換回專案。換掉它，舊的回報就對不回來。專案改過名字時，把舊的 `擁有者/repo名稱` 加進該專案的 `aliases`。
+
 數字由工具從工具回傳的原始紀錄讀取，session 不需要也不應該自己抄寫或修改任何數字。

@@ -1,8 +1,13 @@
+import contextlib
+import importlib.util
+import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
 import collect  # noqa: E402
@@ -42,50 +47,115 @@ def session(sid, cost, updated="2026-01-02T00:00:00.5Z", created="2026-01-01T00:
                                             "cache_read_tokens": 4, "cost_usd": cost}}, **extra}
 
 
+KEY = c.make_key("0123456789abcdef0123")
+
+
 class Collect(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = self.tmp.name
         self.addCleanup(self.tmp.cleanup)
+        self.app = self.dir + "/w/app"
+        os.makedirs(self.app + "/src")
+        for args in (["init", "-q"], ["remote", "add", "origin", "git@github.com:Me/Secret-App.git"]):
+            subprocess.run(["git", "-C", self.app, *args], check=True)
 
-    def run_collect(self, *args):
-        collect.main([*args, "--reporter", "test-box", "--out", self.dir + "/out"])
-        return c.read_csv(self.dir + "/out/test-box.csv")
+    def run_collect(self, *args, cloud="", name="test-box"):
+        env = {"CLAUDE_CODE_REMOTE": cloud, "CLAUDE_CODE_ACCOUNT_UUID": "someone"}
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()) as screen:
+            collect.main([*args, "--key", KEY, "--reporter", name, "--out", self.dir + "/out",
+                          "--claude-logs", self.dir + "/claude", "--codex-logs", self.dir + "/codex"])
+        self.screen = screen.getvalue()
+        with open(f"{self.dir}/out/{name}.csv") as fh:
+            self.assertNotIn("secret", fh.read().lower())
+        return c.read_csv(f"{self.dir}/out/{name}.csv")
 
-    def test_claude_counts_each_message_once_and_uses_taipei_dates(self):
-        write_lines(self.dir + "/logs/a/x.jsonl", [assistant("1", 1), assistant("1", 50), assistant("2", 7),
-                                                    assistant("3", 999, cwd="/w/application")])
-        rows = self.run_collect("claude", "--project", "P07=/w/app", "--logs", self.dir + "/logs")
-        self.assertEqual([(r["date"], r["input_tokens"], r["output_tokens"]) for r in rows], [("2026-01-02", "20", "57")])
+    def codex_log(self, name, *events, **meta):
+        write_lines(self.dir + "/codex/sessions/" + name, [
+            {"type": "session_meta", "timestamp": "", "payload": {"id": name, "cwd": "/gone/app", **meta}}, *events])
 
-    def test_codex_uses_increases_and_takes_cached_input_out(self):
-        write_lines(self.dir + "/logs/sessions/rollout-1.jsonl", [
-            {"type": "session_meta", "timestamp": "", "payload": {"id": "t1", "cwd": "/w/app"}},
-            codex_total(100, 40, 10), codex_total(100, 40, 10), codex_total(300, 200, 30),
-            codex_total(50, 0, 5, last=(50, 0, 5))])
-        row = self.run_collect("codex", "--project", "P07=/w/app", "--logs", self.dir + "/logs")[0]
+    def test_claude_finds_the_project_and_counts_each_message_once(self):
+        write_lines(self.dir + "/claude/a/x.jsonl", [
+            assistant("1", 1, cwd=self.app + "/src"), assistant("1", 50, cwd=self.app + "/src"),
+            assistant("2", 7, cwd=self.app + "/removed/worktree"), assistant("3", 999, cwd="/gone/other")])
+        rows = {r["project"]: r for r in self.run_collect()}
+        self.assertEqual(set(rows), {c.repo_id(KEY, "me/secret-app"), c.repo_id(KEY, c.NO_REPO)})
+        row = rows[c.repo_id(KEY, "me/secret-app")]
+        self.assertEqual((row["date"], row["input_tokens"], row["output_tokens"]), ("2026-01-02", "20", "57"))
+        self.assertIn("/gone/other: 1,009 tokens", self.screen)
+        self.assertIn("me/secret-app: 77 tokens", self.screen)
+
+    def test_a_folder_named_later_moves_its_tokens_without_counting_twice(self):
+        write_lines(self.dir + "/claude/a/x.jsonl", [assistant("1", 5, cwd="/gone/other/src")])
+        self.assertEqual(self.run_collect()[0]["project"], c.repo_id(KEY, c.NO_REPO))
+        rows = self.run_collect("--map", "/gone/other=Me/Secret-App")
+        self.assertEqual([(r["project"], r["output_tokens"]) for r in rows], [(c.repo_id(KEY, "me/secret-app"), "5")])
+
+    def test_a_day_whose_old_logs_were_deleted_keeps_its_numbers(self):
+        log = self.dir + "/claude/a/x.jsonl"
+        write_lines(log, [assistant("1", 5, cwd=self.app), assistant("2", 6, cwd=self.app)])
+        self.run_collect()
+        write_lines(log, [assistant("2", 6, cwd=self.app), assistant("3", 1, cwd=self.app, when="2026-01-03T17:00:00Z")])
+        self.assertEqual([(r["date"], r["output_tokens"]) for r in self.run_collect()], [("2026-01-02", "11"), ("2026-01-04", "1")])
+
+    def test_the_same_log_is_not_reported_under_two_names(self):
+        write_lines(self.dir + "/claude/a/x.jsonl", [assistant("1", 5, cwd=self.app)])
+        self.run_collect()
+        with self.assertRaisesRegex(SystemExit, "already in test-box.csv"):
+            self.run_collect(name="other-box")
+
+    def test_codex_uses_increases_and_the_address_in_the_log(self):
+        self.codex_log("rollout-1.jsonl", codex_total(100, 40, 10), codex_total(100, 40, 10), codex_total(300, 200, 30),
+                       codex_total(50, 0, 5, last=(50, 0, 5)), git={"repository_url": "https://github.com/me/secret-app"})
+        row = self.run_collect()[0]
         self.assertEqual((row["input_tokens"], row["cache_read_tokens"], row["output_tokens"]), ("150", "200", "35"))
+        self.assertEqual((row["project"], row["agent"]), (c.repo_id(KEY, "me/secret-app"), "codex-local"))
 
     def test_codex_fork_does_not_count_its_parent_again(self):
-        write_lines(self.dir + "/logs/rollout-2.jsonl", [
-            {"type": "session_meta", "timestamp": "", "payload": {"id": "t2", "forked_from_id": "t1", "cwd": "/w/app"}},
-            codex_total(1000, 0, 100), codex_total(1100, 0, 120)])
-        row = self.run_collect("codex", "--project", "P07=/w/app", "--logs", self.dir + "/logs")[0]
+        self.codex_log("rollout-2.jsonl", codex_total(1000, 0, 100), codex_total(1100, 0, 120), forked_from_id="t1")
+        row = self.run_collect()[0]
         self.assertEqual((row["input_tokens"], row["output_tokens"]), ("100", "20"))
 
-    def test_running_twice_changes_nothing_and_old_rows_stay(self):
-        args = ["manual", "--project", "P07", "--agent", "cursor", "--input", "5"]
+    def test_codex_reads_compressed_logs_or_stops(self):
+        self.codex_log("rollout-3.jsonl", codex_total(10, 0, 1))
+        plain = self.dir + "/codex/sessions/rollout-3.jsonl"
+        if importlib.util.find_spec("zstandard"):
+            import zstandard
+            with open(plain, "rb") as fh, open(plain + ".zst", "wb") as out:
+                out.write(zstandard.compress(fh.read()))
+            self.assertEqual(self.run_collect()[0]["output_tokens"], "1")  # both copies present: counted once
+            os.remove(plain)
+            self.assertEqual(self.run_collect()[0]["output_tokens"], "1")
+        else:
+            os.rename(plain, plain + ".zst")
+            with mock.patch("shutil.which", return_value=None), self.assertRaisesRegex(SystemExit, "zstandard"):
+                self.run_collect()
+
+    def test_manual_rows_replace_only_themselves(self):
+        args = ["manual", "--repo", "me/secret-app", "--agent", "cursor", "--input", "5"]
         self.run_collect(*args, "--date", "2026-01-01")
         self.run_collect(*args, "--date", "2026-01-02")
         self.assertEqual(len(self.run_collect(*args, "--date", "2026-01-02")), 2)
 
-    def test_cloud_adds_up_the_sessions_of_one_repository(self):
-        write_lines(self.dir + "/logs/a.jsonl", tool_call("1", "get_session", {"ccr": session("session_a", 1.5)})
+    def test_cloud_adds_up_sessions_and_refuses_an_account_that_snapshots_cover(self):
+        write_lines(self.dir + "/claude/a.jsonl", tool_call("1", "get_session", {"ccr": session("session_a", 1.5)})
                     + tool_call("2", "get_session", {"ccr": session("session_b", 2)}))
-        row = self.run_collect("cloud", "--project", "P07=me/secret-app", "--logs", self.dir + "/logs", "--date", "2026-01-03")[0]
-        self.assertEqual((row["cost_usd"], row["sessions"], row["kind"]), ("3.5000", "2", "cumulative"))
-        with open(self.dir + "/out/test-box.csv") as fh:
-            self.assertNotIn("secret", fh.read())
+        with mock.patch.object(collect, "ROOT", self.dir):
+            row = self.run_collect("--date", "2026-01-03", cloud="true")[0]
+            self.assertEqual((row["cost_usd"], row["sessions"], row["kind"]), ("3.5000", "2", "cumulative"))
+            line = {"session": "S001", "project": "P01", "kind": "cloud", "status": "measured", "cost_usd": "2",
+                    "input_tokens": 1, "output_tokens": 2, "cache_write_tokens": 3, "cache_read_tokens": 4}
+            c.write_csv(self.dir + "/snapshots/2026-01-02.csv", c.SNAPSHOT_FIELDS, [line])
+            with self.assertRaisesRegex(SystemExit, "already recorded"):
+                self.run_collect(cloud="true")
+
+    def test_addresses_and_keys(self):
+        for url in ("https://github.com/Me/App.git", "git@github.com:Me/App.git", "ssh://git@github.com/Me/App", "Me/App",
+                    "https://user:pass@github.com/Me/App/"):
+            self.assertEqual(c.repo_path(url), "Me/App", url)
+        self.assertEqual([c.repo_path(x) for x in ("", None, "app", "/home/me/app")], [None] * 4)
+        self.assertTrue(c.key_ok(KEY))
+        self.assertFalse(c.key_ok(KEY[:-1]) or c.key_ok("") or c.key_ok(KEY.replace("0", "1", 1)))
 
 
 class Validate(unittest.TestCase):
@@ -98,7 +168,7 @@ class Validate(unittest.TestCase):
 
     def test_accepts_codes_and_numbers_only(self):
         good = "2026-01-01,P07,codex-local,daily,1,2,0,3,,none,1"
-        self.assertEqual(self.check(good), [])
+        self.assertEqual(self.check(good) + self.check(good.replace("P07", "X0123456789")), [])
         for bad in (good.replace("P07", "my-app"), good.replace("codex-local", "my-app"), good + ",note",
                     good.replace(",1,2,", ",one,2,"), good.replace(",,none", ",5,none"), good + "\n" + good):
             self.assertTrue(self.check(bad), bad)
@@ -109,6 +179,14 @@ class Validate(unittest.TestCase):
 class Snapshot(unittest.TestCase):
     def state(self):
         return {"projects": {}, "sessions": {}, "history": {}, "runs": []}
+
+    def test_report_ids_turn_back_into_codes_and_unknown_ones_stay(self):
+        state = {**self.state(), "report_key": KEY, "projects": {"P07": {"repo": "Me/New-Name", "aliases": ["me/old-name"], "label": "x"}}}
+        with tempfile.TemporaryDirectory() as root:
+            sums = {("2026-01-01", r): ([1, 1, 0, 0], 1) for r in ("me/new-name", "me/old-name", "me/unheard-of")}
+            c.write_csv(root + "/reports/pc-a.csv", c.REPORT_FIELDS, collect.report_rows(KEY, sums, "codex-local"))
+            got = sorted(r["project"] for r in snapshot.agent_reports(state, root))
+        self.assertEqual(got, ["P07", "P07", c.repo_id(KEY, "me/unheard-of")])
 
     def test_daily_increase_starts_after_the_first_balance(self):
         state = self.state()

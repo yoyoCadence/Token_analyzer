@@ -25,7 +25,7 @@ import common as c  # noqa: E402
 import validate  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-AUTOMATION, NO_REPO = "@automation", "@none"
+AUTOMATION, NO_REPO = "@automation", c.NO_REPO
 # Longest gap between two commits that counts as work, in minutes. Set by comparing the sum of
 # the gaps with the API time that sessions reported: 10 to 30 fits, 180 is five times too much.
 # The second value is only used to show how far the estimate moves.
@@ -302,13 +302,17 @@ def public_snapshot(state, date, root=ROOT):
     return path
 
 
-def agent_reports(root=ROOT):
-    rows = []
+def agent_reports(state, root=ROOT):
+    """Agents write keyed ids. Turn them back into codes; an id that fits no known project stays."""
+    key, codes, rows = state.get("report_key"), {}, []
+    for code, project in state["projects"].items() if key else []:
+        for repo in [project["repo"], *project.get("aliases", [])]:
+            codes[c.repo_id(key, repo)] = code
     for path in sorted(glob.glob(os.path.join(root, "reports", "*.csv"))):
         if validate.check_report(path):
             continue
         name = os.path.splitext(os.path.basename(path))[0]
-        rows += [{**r, "reporter": name} for r in c.read_csv(path)]
+        rows += [{**r, "project": codes.get(r["project"], r["project"]), "reporter": name} for r in c.read_csv(path)]
     return rows
 
 
@@ -341,11 +345,11 @@ def site_data(state, commits):
                          "parts": cost_parts(state, entry, past[-1][1:] if past else None)})
     return {"projects": [{"code": k, "label": v["label"], "repo": v["repo"]} for k, v in state["projects"].items()],
             "sessions": sessions, "daily": daily_deltas(state), "runs": state["runs"][-60:],
-            "reports": agent_reports(), "stale_repos": state.get("stale_repos", [])}
+            "reports": agent_reports(state), "report_key": state.get("report_key", ""), "stale_repos": state.get("stale_repos", [])}
 
 
 def private_words(state):
-    words = set()
+    words = {state["report_key"]} if state.get("report_key") else set()
     for project in state["projects"].values():
         if not project["repo"].startswith("@"):
             words.update({project["repo"], project["repo"].split("/")[-1], project["label"]})

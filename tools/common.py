@@ -5,6 +5,8 @@ session id. Those live only in the private state file, which is never committed.
 """
 import csv
 import glob
+import hashlib
+import hmac
 import io
 import json
 import os
@@ -25,6 +27,7 @@ REPORT_KINDS = {"daily", "cumulative"}
 COST_BASIS = {"list_price", "billed", "none"}
 
 PROJECT_RE = re.compile(r"^P\d{2}$")
+REPORT_PROJECT_RE = re.compile(r"^(P\d{2}|X[0-9a-f]{10})$")
 SESSION_RE = re.compile(r"^S\d{3,4}$")
 REPORTER_RE = re.compile(r"^[a-z][a-z0-9-]{2,23}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -36,6 +39,32 @@ def parse_time(text):
 
 def local_date(text):
     return parse_time(text).astimezone(TAIPEI).strftime("%Y-%m-%d")
+
+
+# ---------- project ids in reports ----------
+
+NO_REPO = "@none"
+
+
+def make_key(secret):
+    return f"tk-{secret}-{hashlib.sha256(secret.encode()).hexdigest()[:4]}"
+
+
+def key_ok(key):
+    parts = (key or "").split("-")
+    return len(parts) == 3 and len(parts[1]) >= 20 and make_key(parts[1]) == key
+
+
+def repo_id(key, repo):
+    """A project's id in public reports. Only a holder of the key can tell which project it is."""
+    return "X" + hmac.new(key.encode(), repo.lower().encode(), hashlib.sha256).hexdigest()[:10]
+
+
+def repo_path(url):
+    """owner/repo from any form of git address."""
+    text = re.sub(r"\.git/?$", "", (url or "").strip()).rstrip("/")
+    text = re.sub(r"^[a-z+]+://[^/]+/", "", text, flags=re.I) if "://" in text else re.sub(r"^[^/:]+:", "", text)
+    return text if re.fullmatch(r"[^/\s\\]+(/[^/\s\\]+)+", text) else None
 
 
 # ---------- transcripts ----------

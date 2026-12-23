@@ -49,8 +49,8 @@ def check_report(path):
         where = f"{path}:{i}"
         if not c.DATE_RE.match(row["date"]):
             out.append(f"{where}: date must be YYYY-MM-DD")
-        if not c.PROJECT_RE.match(row["project"]):
-            out.append(f"{where}: project must be a code such as P07, never a name")
+        if not c.REPORT_PROJECT_RE.match(row["project"]):
+            out.append(f"{where}: project must be the id that collect.py writes, never a name")
         if row["agent"] not in c.REPORT_AGENTS:
             out.append(f"{where}: agent is not one of {sorted(c.REPORT_AGENTS)}")
         if row["kind"] not in c.REPORT_KINDS:
