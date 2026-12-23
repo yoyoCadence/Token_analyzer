@@ -104,6 +104,14 @@ def needed(state, files, now):
     return unique, fetched, listed, more, coordinator
 
 
+def still_to_fetch(want, fetched, listed):
+    """Also names a session that was looked up before the list showed newer activity."""
+    def behind(sid):
+        row = listed.get(sid)
+        return row and c.parse_time(row["updated_at"]) - c.parse_time(fetched[sid]["updated_at"]) >= timedelta(seconds=1)
+    return [s for s in want if s not in fetched or behind(s)]
+
+
 # ---------- projects ----------
 
 def project_code(state, repo):
@@ -385,7 +393,7 @@ def main(argv=None):
 
     files = c.transcript_files(args.logs)
     want, fetched, listed, more, coordinator = needed(state, files, now)
-    todo = [s for s in want if s not in fetched]
+    todo = still_to_fetch(want, fetched, listed)
     if args.step == "plan":
         if not listed:
             sys.exit("No list_sessions result since the last snapshot. Call list_sessions first.")
@@ -397,6 +405,8 @@ def main(argv=None):
 
     if not listed:
         sys.exit("No list_sessions result since the last snapshot. Nothing was written.")
+    if todo:
+        print(f"WARNING: {len(todo)} sessions were not looked up and will be recorded as missing. Run plan first.")
     at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     changed, anomalies = update_sessions(state, fetched, coordinator, at)
     code = {s: state["sessions"][s]["code"] for s in state["sessions"]}

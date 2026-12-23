@@ -157,6 +157,10 @@ class Snapshot(unittest.TestCase):
             state["runs"].append({"at": "2026-01-02T02:00:00Z"})
             want, fetched, listed, _, _ = snapshot.needed(state, files, c.parse_time("2026-01-03T02:00:00Z"))
         self.assertEqual((want, fetched, len(listed)), (["session_a"], {}, 1))
+        early = {"session_a": session("session_a", 10, updated="2026-01-02T00:00:00Z")}
+        self.assertEqual(snapshot.still_to_fetch(want, early, listed), ["session_a"])
+        early["session_a"]["updated_at"] = "2026-01-03T00:00:00Z"
+        self.assertEqual(snapshot.still_to_fetch(want, early, listed), [])
 
     def test_cost_is_spread_by_time_and_a_task_card_passes_its_time_on(self):
         state = self.state()
