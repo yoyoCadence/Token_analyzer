@@ -1,24 +1,24 @@
 # 每日快照流程
 
-由排程啟動的 Claude Code session 執行。狀態檔(代號對照表、歷史數字)是私人的,放在使用者的私人看板頁裡,不在這個 repo。
+由排程啟動的 Claude Code session 執行。狀態檔(代號對照表、歷史數字)是私人的，放在使用者的私人看板頁裡，不在這個 repo。
 
 以下用 `$W` 代表 repo 以外的工作資料夾。
 
-1. 從私人看板頁取回 `state.json`、`commits.json`,放到 `$W/state.json` 和 `$W/site/commits.json`。取不回來就停止並回報,**不要用空的狀態檔重建**,否則代號會全部重編。
-2. 呼叫 `list_sessions`(limit 100,讀完所有頁)、`list_triggers`、`resolve_project_session`。對 `resolve_project_session` 回傳的 session 呼叫 `get_session`。
-3. 找出要更新的 session,逐一呼叫 `get_session`,再執行一次確認剩下 0 個。查不到的(not found)記下來,不要重試超過一次:
+1. 從私人看板頁取回 `state.json`、`commits.json`，放到 `$W/state.json` 和 `$W/site/commits.json`。取不回來就停止並回報，**不要用空的狀態檔重建**，否則代號會全部重編。
+2. 呼叫 `list_sessions`(limit 100，讀完所有頁)、`list_triggers`、`resolve_project_session`。對 `resolve_project_session` 回傳的 session 呼叫 `get_session`。
+3. 找出要更新的 session，逐一呼叫 `get_session`，再執行一次確認剩下 0 個。查不到的(not found)記下來，不要重試超過一次：
 
    ```bash
    python3 tools/snapshot.py plan --state $W/state.json
    ```
 
-4. 更新各專案的 commit 紀錄。讀不到的私有 repo 會沿用上次的資料:
+4. 更新各專案的 commit 紀錄。讀不到的私有 repo 會沿用上次的資料：
 
    ```bash
    python3 tools/snapshot.py clone --state $W/state.json --repos $W/repos
    ```
 
-5. 寫出快照和看板資料:
+5. 寫出快照和看板資料：
 
    ```bash
    python3 tools/snapshot.py ingest --state $W/state.json --repos $W/repos --site $W/site
@@ -30,7 +30,7 @@
    python3 tools/snapshot.py leakcheck --state $W/state.json
    ```
 
-7. 只提交 `snapshots/`,訊息用 `snapshot: 日期`,push 到 `main`。
+7. 只提交 `snapshots/`，訊息用 `snapshot: 日期`,push 到 `main`。
 8. 把 `state.json`、`data.json`、`commits.json` 發布回私人看板頁。看板頁的 `index.html` 不用動。
 
-數字由工具從工具回傳的原始紀錄讀取,session 不需要也不應該自己抄寫或修改任何數字。
+數字由工具從工具回傳的原始紀錄讀取，session 不需要也不應該自己抄寫或修改任何數字。

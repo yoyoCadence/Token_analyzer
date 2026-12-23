@@ -26,7 +26,10 @@ import validate  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AUTOMATION, NO_REPO = "@automation", "@none"
-GAP_CAP_MIN = 180
+# Longest gap between two commits that counts as work, in minutes. Set by comparing the sum of
+# the gaps with the API time that sessions reported: 10 to 30 fits, 180 is five times too much.
+# The second value is only used to show how far the estimate moves.
+GAP_CAP_MIN, GAP_CAP_WIDE = 15, 60
 
 
 def load(path):
@@ -51,18 +54,19 @@ def norm_id(text):
 
 def listed_sessions(files):
     """Rows of every list_sessions page. The tool answers with objects or with columns."""
-    rows, more = {}, None
+    rows, more, complete = {}, False, False
     for _, text in c.tool_results(files, {"list_sessions"}):
         doc = c.first_json(text, '{"ccr"')
         if not doc:
             continue
         page = doc["ccr"]
         more = bool(page.get("has_more"))
+        complete = complete or not more
         for item in page.get("data") or []:
             if isinstance(item, list):
                 item = dict(zip(page["columns"], item))
             rows[item["id"]] = item
-    return rows, more
+    return rows, more and not complete
 
 
 def extra_ids(files, fetched):
@@ -212,12 +216,28 @@ def read_commits(state, folder):
     return by_code
 
 
+def gap_weights(created, items, cap):
+    last, held, weights = c.parse_time(created), 0, []
+    for item in items:
+        now = c.parse_time(item["d"])
+        gap = min(max((now - last).total_seconds() / 60, 0.5), cap)
+        last = now
+        if c.MARKER.search(item["t"]):
+            held = max(held, gap)
+            weights.append(0)
+        else:
+            weights.append(max(gap, held))
+            held = 0
+    return weights
+
+
 def spread_cost(state, commits):
-    """Split each session's measured cost over its commits by the time each one took.
-    Time is the gap since the previous commit, at most three hours. An estimate."""
+    """Estimate what each commit cost: its session's measured cost, shared out by the time
+    since the previous commit. A commit that only moves a task card gets nothing and passes
+    its time on. e is the estimate; r (longer gaps count) and q (equal shares) show its spread."""
     groups = collections.defaultdict(list)
     for item in commits:
-        item["e"] = 0
+        item.update(e=0, r=0, q=0)
         if item["s"]:
             groups[item["s"]].append(item)
     for sid, entry in state["sessions"].items():
@@ -225,14 +245,13 @@ def spread_cost(state, commits):
         cost = state["history"][sid][-1][5] if state["history"].get(sid) else 0
         if not items or not cost:
             continue
-        last, weights = c.parse_time(entry["created"]), []
-        for item in items:
-            now = c.parse_time(item["d"])
-            weights.append(min(max((now - last).total_seconds() / 60, 1), GAP_CAP_MIN))
-            last = now
-        for item, weight in zip(items, weights):
-            item["e"] = round(cost * weight / sum(weights), 4)
-            item["q"] = round(cost / len(items), 4)
+        equal = [0 if c.MARKER.search(x["t"]) else 1 for x in items]
+        for key, weights in (("e", gap_weights(entry["created"], items, GAP_CAP_MIN)),
+                             ("r", gap_weights(entry["created"], items, GAP_CAP_WIDE)), ("q", equal)):
+            if not sum(weights):
+                weights = [1] * len(items)
+            for item, weight in zip(items, weights):
+                item[key] = round(cost * weight / sum(weights), 4)
 
 
 # ---------- outputs ----------
@@ -385,7 +404,7 @@ def main(argv=None):
         commits[item["p"]].append(item)
     fresh = read_commits(state, args.repos) if args.repos else {}
     commits.update(fresh)
-    state["stale_repos"] = [k for k, v in state["projects"].items() if not v["repo"].startswith("@") and k not in fresh]
+    state["stale_repos"] = [k for k, v in state["projects"].items() if not v["repo"].startswith("@") and v.get("host", "github.com") == "github.com" and k not in fresh]
     flat = [x for items in commits.values() for x in items]
     spread_cost(state, flat)
     flat.sort(key=lambda x: (x["p"], x["d"]))

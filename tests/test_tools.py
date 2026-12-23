@@ -141,12 +141,14 @@ class Snapshot(unittest.TestCase):
             want, _, listed, more, _ = snapshot.needed(state, c.transcript_files(folder), now)
         self.assertEqual((want, len(listed), more), (["session_b", "session_c", "session_d"], 2, False))
 
-    def test_cost_is_spread_by_time_and_adds_up(self):
+    def test_cost_is_spread_by_time_and_a_task_card_passes_its_time_on(self):
         state = self.state()
         snapshot.update_sessions(state, {"session_a": session("session_a", 9)}, set(), "t")
-        items = [{"s": "S001", "d": "2026-01-01T01:00:00+00:00"}, {"s": "S001", "d": "2026-01-01T03:00:00+00:00"}]
+        at = lambda minute, text: {"s": "S001", "d": f"2026-01-01T00:{minute:02d}:00+00:00", "t": text}  # noqa: E731
+        items = [at(5, "feat: a"), at(15, "T-1: in progress"), at(16, "feat: b"), at(59, "fix: c")]
         snapshot.spread_cost(state, items)
-        self.assertEqual([i["e"] for i in items], [3, 6])
+        self.assertEqual([i["e"] for i in items], [1.5, 0, 3, 4.5])
+        self.assertEqual([i["q"] for i in items], [3, 0, 3, 3])
 
     def test_parts_need_a_cache_write_price_in_range(self):
         state = {"prices": {"m": {"input": 4, "output": 20, "cache_read": 0.2, "cache_write": [5, 8]}}}

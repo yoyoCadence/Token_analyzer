@@ -159,6 +159,10 @@ SUGGESTED = _rules([
 ])
 
 
+# A commit that only moves a task card. The work it names is in the commits after it.
+MARKER = re.compile(r"\bin progress\b|^(docs|chore)?\(?tasks?\)?: ?(開始|start)", re.I)
+
+
 def classify(subject, default=None):
     """Task type of a commit. A project whose work is mostly one kind (such as modelling)
     can name that kind as its default; only what the subject declares then overrides it."""
