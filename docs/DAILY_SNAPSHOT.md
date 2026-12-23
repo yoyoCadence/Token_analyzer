@@ -1,6 +1,6 @@
 # 每日快照流程
 
-由排程啟動的 Claude Code session 執行。狀態檔(代號對照表、歷史數字)是私人的，放在使用者的私人看板頁裡，不在這個 repo。
+排程喚醒一個固定的派工 session，由它另開一個新的工作 session 執行下面的步驟。排程直接啟動的 session 沒有讀取用量的工具，所以不能直接執行。狀態檔(代號對照表、歷史數字)是私人的，放在使用者的私人看板頁裡，不在這個 repo。
 
 以下用 `$W` 代表 repo 以外的工作資料夾。
 
@@ -24,13 +24,13 @@
    python3 tools/snapshot.py ingest --state $W/state.json --repos $W/repos --site $W/site
    ```
 
-6. 檢查公開檔案沒有私人名稱。沒有通過就不要 push:
+6. 檢查公開檔案沒有私人名稱。沒有通過就不要 push：
 
    ```bash
    python3 tools/snapshot.py leakcheck --state $W/state.json
    ```
 
-7. 只提交 `snapshots/`，訊息用 `snapshot: 日期`,push 到 `main`。
+7. 只提交 `snapshots/`，訊息用 `snapshot: 日期`，push 到 `main`。
 8. 把 `state.json`、`data.json`、`commits.json` 發布回私人看板頁。看板頁的 `index.html` 不用動。
 
 數字由工具從工具回傳的原始紀錄讀取，session 不需要也不應該自己抄寫或修改任何數字。

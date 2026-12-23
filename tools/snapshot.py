@@ -118,7 +118,7 @@ def project_code(state, repo):
 def session_kind(session, coordinator):
     if session["id"] in coordinator or "hearth_routine_relays" in (session.get("external_metadata") or {}):
         return "coordinator"
-    if session.get("origin") == "scheduled_trigger":
+    if session.get("origin") in ("scheduled_trigger", "force_run_trigger"):
         return "routine"
     return "local" if session.get("environment_kind") == "bridge" else "cloud"
 
