@@ -198,6 +198,37 @@ class Snapshot(unittest.TestCase):
         self.assertEqual((changed, odd), (2, []))
         self.assertEqual([(d["date"], d["usd"]) for d in snapshot.daily_deltas(state)], [("2026-01-03", 7)])
 
+    def test_missed_days_are_marked_as_one_period(self):
+        state = self.state()
+        first, last = "2026-01-02T21:17:00Z", "2026-01-07T21:17:00Z"  # 05:17 on the 3rd and on the 8th
+        for at, cost in ((first, 10), (last, 14)):
+            found = {"session_a": session("session_a", cost, updated=at)}
+            snapshot.update_sessions(state, found, set(), at)
+            state["runs"].append({"at": at, "missing": []})
+        self.assertEqual([(d["from"], d["date"], d["usd"]) for d in snapshot.daily_deltas(state)], [("2026-01-03", "2026-01-07", 4)])
+        state["runs"].insert(1, {"at": "2026-01-06T21:17:00Z", "missing": []})  # a run that saw no change closes the gap
+        self.assertNotIn("from", snapshot.daily_deltas(state)[0])
+        state["runs"][1]["missing"] = ["S001"]  # unless that run could not read this session
+        self.assertEqual(snapshot.daily_deltas(state)[0]["from"], "2026-01-03")
+
+    def test_a_new_coordinator_is_found_and_filed_under_automation(self):
+        now = c.parse_time("2026-01-03T00:00:00Z")
+        chat = session("session_c", 1, origin="claude-in-hearth", session_context={"model": "m"})
+        with tempfile.TemporaryDirectory() as folder:
+            rows = tool_call("1", "list_sessions", {"ccr": {"data": [{"id": "session_a", "updated_at": "2026-01-02T00:00:00Z"}], "has_more": False}})
+            rows += tool_call("2", "list_triggers", {"data": [{"persistent_session_id": "session_a"}, {"persistent_session_id": "session_c"}]})
+            write_lines(folder + "/x.jsonl", rows)
+            state = self.state()
+            state["sessions"]["session_a"] = {"updated": "2026-01-02T00:00:00Z"}
+            want, _, _, _, coordinator = snapshot.needed(state, c.transcript_files(folder), now)
+        self.assertEqual((want, coordinator), (["session_c"], set()))
+        state = self.state()
+        wrong = snapshot.project_code(state, c.NO_REPO)
+        state["sessions"]["session_c"] = {"code": "S001", "project": wrong, "status": "measured", "updated": "2026-01-01T00:00:00Z"}
+        snapshot.update_sessions(state, {"session_c": chat}, set(), "2026-01-03T00:00:00Z")
+        entry = state["sessions"]["session_c"]
+        self.assertEqual((entry["kind"], state["projects"][entry["project"]]["repo"]), ("coordinator", "@automation"))
+
     def test_a_total_that_falls_is_reported_and_an_older_result_is_ignored(self):
         state = self.state()
         snapshot.update_sessions(state, {"session_a": session("session_a", 10)}, set(), "2026-01-02T01:00:00Z")

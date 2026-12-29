@@ -5,7 +5,7 @@
 以下用 `$W` 代表 repo 以外的工作資料夾。
 
 1. 從私人看板頁取回 `state.json`、`commits.json`，放到 `$W/state.json` 和 `$W/site/commits.json`。取不回來就停止並回報，**不要用空的狀態檔重建**，否則代號會全部重編。
-2. 呼叫 `list_sessions`(limit 100，讀完所有頁)、`list_triggers`、`resolve_project_session`。對 `resolve_project_session` 回傳的 session 呼叫 `get_session`。
+2. 呼叫 `list_sessions`(limit 100，讀完所有頁)、`list_triggers`、`resolve_project_session`。`resolve_project_session` 若回傳 session，就對它呼叫 `get_session`；沒有回傳時略過，`plan` 會從 `list_triggers` 找出目前的總管對話。
 3. 找出要更新的 session，逐一呼叫 `get_session`，再執行一次確認剩下 0 個。查不到的(not found)記下來，不要重試超過一次：
 
    ```bash
@@ -34,5 +34,7 @@
 8. 把 `state.json`、`data.json`、`commits.json` 發布回私人看板頁。看板頁的 `index.html` 不用動。
 
 `state.json` 裡的 `report_key` 是各 agent 回報時用的對應金鑰，用來把 `reports/` 的編號換回專案。換掉它，舊的回報就對不回來。專案改過名字時，把舊的 `擁有者/repo名稱` 加進該專案的 `aliases`。
+
+排程漏跑時不要補造快照。漏掉那幾天的增加量會合併成一筆，看板會標示起訖日期。
 
 數字由工具從工具回傳的原始紀錄讀取，session 不需要也不應該自己抄寫或修改任何數字。

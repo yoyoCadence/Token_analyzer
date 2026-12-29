@@ -76,6 +76,8 @@ def extra_ids(files, fetched, since=None):
         if name == "resolve_project_session":
             coordinator.update(re.findall(r'"session_id":\s*"(session_\w+)"', text))
         else:
+            # The session that a schedule reports to. It is how a new coordinator is found.
+            routines.update(re.findall(r'"persistent_session_id":\s*"(session_\w+)"', text))
             for run in re.findall(r'"last_run":\s*(\{[^{}]*\})', text):
                 routines.update(norm_id(x) for x in re.findall(r'"session_id":\s*"((?:session|cse)_\w+)"', run))
     for session in fetched.values():
@@ -99,7 +101,7 @@ def needed(state, files, now):
             want.append(sid)
     want += [s for s in sorted(coordinator)]
     recent = (now - timedelta(days=2)).isoformat()
-    want += [s for s in sorted(routines) if s not in known or known[s]["updated"] >= recent[:19]]
+    want += [s for s in sorted(routines - set(listed)) if s not in known or known[s]["updated"] >= recent[:19]]
     unique = list(dict.fromkeys(want))
     return unique, fetched, listed, more, coordinator
 
@@ -126,7 +128,7 @@ def project_code(state, repo):
 
 
 def session_kind(session, coordinator):
-    if session["id"] in coordinator or "hearth_routine_relays" in (session.get("external_metadata") or {}):
+    if session["id"] in coordinator or session.get("origin") == "claude-in-hearth" or "hearth_routine_relays" in (session.get("external_metadata") or {}):
         return "coordinator"
     if session.get("origin") in ("scheduled_trigger", "force_run_trigger"):
         return "routine"
@@ -148,6 +150,8 @@ def update_sessions(state, fetched, coordinator, at):
             number = max([int(e["code"][1:]) for e in state["sessions"].values()] or [0]) + 1
             entry = state["sessions"][sid] = {"code": f"S{number:03d}", "project": project_code(state, repo),
                                               "status": "unavailable"}
+        if kind in ("routine", "coordinator") and state["projects"][entry["project"]]["repo"] == NO_REPO:
+            entry["project"] = project_code(state, AUTOMATION)
         context = session.get("session_context") or {}
         entry.update({
             "title": session.get("title") or "(無標題)", "kind": kind,
@@ -269,9 +273,13 @@ def spread_cost(state, commits):
 def daily_deltas(state):
     """Measured increase between two snapshots, by date in Taipei. A snapshot taken before six
     in the morning closes the day before. The first snapshot of a session is a starting
-    balance, unless the session began after the previous run."""
+    balance, unless the session began after the previous run. When days were missed, the
+    increase belongs to all of them together: from is the first day it covers."""
     runs = [r["at"] for r in state["runs"]]
-    out = collections.defaultdict(lambda: [0, 0.0])
+    out = collections.defaultdict(lambda: [0, 0.0, None])
+
+    def closes(at):
+        return c.local_date((c.parse_time(at) - timedelta(hours=6)).isoformat())
     for sid, rows in state["history"].items():
         entry = state["sessions"][sid]
         for i, row in enumerate(rows):
@@ -282,11 +290,17 @@ def daily_deltas(state):
                 if not earlier or c.parse_time(entry["created"]) < c.parse_time(earlier[-1]):
                     continue
                 before = [None, 0, 0, 0, 0, 0]
-            day = (c.parse_time(row[0]) - timedelta(hours=6)).isoformat()
-            key = c.local_date(day), entry["project"]
+            day = closes(row[0])
+            key = day, entry["project"]
+            seen = [r["at"] for r in state["runs"] if r["at"] < row[0] and entry["code"] not in r.get("missing", [])]
+            if seen:
+                start = (datetime.fromisoformat(closes(seen[-1])) + timedelta(days=1)).strftime("%Y-%m-%d")
+                if start < day:
+                    out[key][2] = min(start, out[key][2] or start)
             out[key][0] += sum(row[1:5]) - sum(before[1:5])
             out[key][1] += row[5] - before[5]
-    return [{"date": d, "p": p, "tokens": t, "usd": round(u, 4)} for (d, p), (t, u) in sorted(out.items())]
+    return [{"date": d, "p": p, "tokens": t, "usd": round(u, 4), **({"from": f} if f else {})}
+            for (d, p), (t, u, f) in sorted(out.items())]
 
 
 def public_snapshot(state, date, root=ROOT):
