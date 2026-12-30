@@ -196,7 +196,7 @@ class Snapshot(unittest.TestCase):
                  "session_b": session("session_b", 3, created="2026-01-02T20:00:00Z", updated="2026-01-03T00:00:00Z")}
         changed, odd = snapshot.update_sessions(state, later, set(), "2026-01-03T21:17:00Z")  # 05:17 on the 4th
         self.assertEqual((changed, odd), (2, []))
-        self.assertEqual([(d["date"], d["usd"]) for d in snapshot.daily_deltas(state)], [("2026-01-03", 7)])
+        self.assertEqual([(d["date"], d["usd"]) for d in snapshot.daily_deltas(state)], [("2026-01-03", 4), ("2026-01-03", 3)])
 
     def test_missed_days_are_marked_as_one_period(self):
         state = self.state()
@@ -285,6 +285,39 @@ class Snapshot(unittest.TestCase):
         million = 1_000_000
         self.assertEqual(snapshot.cost_parts(state, {"model": "m"}, [0, million, million, million, 26.2]), [0, 20, 6, 0.2])
         self.assertIsNone(snapshot.cost_parts(state, {"model": "m"}, [0, million, million, million, 40]))
+
+    def test_shared_copy_holds_codes_only(self):
+        sid = "session_01AbCdEfGhIjKlMn"
+        state = {"report_key": KEY, "sessions": {sid: {"title": "My private chat"}},
+                 "projects": {"P01": {"repo": "me/secret-app", "label": "Secret-App"}}}
+        data = {"at": "t", "report_key": KEY, "home": "https://x", "stale_repos": [], "runs": [], "reports": [],
+                "daily": [{"date": "2026-01-01", "p": "P01", "s": "S001", "u": [1, 2, 3, 4], "usd": 1}],
+                "projects": [{"code": "P01", "label": "Secret-App", "repo": "me/secret-app"},
+                             {"code": "P02", "label": "Automation", "repo": "@automation"}],
+                "sessions": [{"code": "S001", "id": sid, "p": "P01", "title": "My private chat", "model": "m", "summary": "x",
+                              "needs": "y", "u": None, "updated": "2026-01-01T20:00:00Z"}]}
+        work = [{"p": "P01", "s": "S001", "w": "measured", "k": "fix", "d": "2026-01-01T20:00:00Z", "t": "fix login", "h": "abc", "e": 1}]
+        out, commits = snapshot.shared_copy(state, data, work)
+        self.assertEqual([p["label"] for p in out["projects"]], ["P01", "Automation"])
+        self.assertEqual(out["sessions"], [{"code": "S001", "p": "P01", "u": None, "title": "S001", "updated": "2026-01-02"}])
+        self.assertEqual(commits, [{"p": "P01", "s": "S001", "w": "measured", "k": "fix", "e": 1, "d": "2026-01-02"}])
+        self.assertFalse({"report_key", "home"} & set(out))
+        data["reports"] = [{"reporter": "secret-app"}]
+        with self.assertRaises(ValueError):
+            snapshot.shared_copy(state, data, work)
+
+    def test_commit_details_drop_attribution_and_name_the_folders(self):
+        with tempfile.TemporaryDirectory() as folder:
+            repo = folder + "/P01.git"
+            git = ["git", "-C", repo, "-c", "user.name=a", "-c", "user.email=a@b"]
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            for name in ("src/ui/a.txt", "src/ui/b.txt", "c.txt"):
+                write_lines(os.path.join(repo, name), [{}])
+            subprocess.run([*git, "add", "."], check=True)
+            subprocess.run([*git, "commit", "-qm", "feat: add (#12)\n\nWhy it is needed\n\nCo-Authored-By: Claude <x@y>\nClaude-Session: https://claude.ai/code/session_x"], check=True)
+            got = snapshot.read_commits({"projects": {"P01": {}}, "sessions": {}}, folder)["P01"]
+        self.assertEqual([(x["t"], x["pr"], x["n"], x["b"], x["a"]) for x in got],
+                         [("feat: add", 12, 3, "Why it is needed", ["src/ui (2)", "(根目錄) (1)"])])
 
     def test_leakcheck_finds_private_names(self):
         import subprocess

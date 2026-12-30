@@ -4,7 +4,7 @@
 
 以下用 `$W` 代表 repo 以外的工作資料夾。
 
-1. 從私人看板頁取回 `state.json`、`commits.json`，放到 `$W/state.json` 和 `$W/site/commits.json`。取不回來就停止並回報，**不要用空的狀態檔重建**，否則代號會全部重編。
+1. 從私人看板頁取回 `state.json`、`commits.json`、`details.json`，放到 `$W/state.json`、`$W/site/commits.json` 和 `$W/site/details.json`。取不回來就停止並回報，**不要用空的狀態檔重建**，否則代號會全部重編。
 2. 呼叫 `list_sessions`(limit 100，讀完所有頁)、`list_triggers`、`resolve_project_session`。`resolve_project_session` 若回傳 session，就對它呼叫 `get_session`；沒有回傳時略過，`plan` 會從 `list_triggers` 找出目前的總管對話。
 3. 找出要更新的 session，逐一呼叫 `get_session`，再執行一次確認剩下 0 個。查不到的(not found)記下來，不要重試超過一次：
 
@@ -31,7 +31,14 @@
    ```
 
 7. 只提交 `snapshots/`，訊息用 `snapshot: 日期`，push 到 `main`。
-8. 把 `state.json`、`data.json`、`commits.json` 發布回私人看板頁。看板頁的 `index.html` 不用動。
+8. 把 `state.json`、`data.json`、`commits.json`、`details.json` 發布回私人看板頁。看板頁的 `index.html` 不用動。
+9. 使用者另有一頁給別人看的**分享版**，只有代號和數字。產生它的資料，再發布到分享版的頁面：
+
+   ```bash
+   python3 tools/snapshot.py share --state $W/state.json --site $W/site --out $W/share
+   ```
+
+   只發布 `$W/share` 裡的 `data.json` 和 `commits.json`。這一步失敗就不要更新分享版。**`$W/state.json` 和 `$W/site` 的檔案絕對不能放到分享版**：打得開頁面的人，讀得到旁邊的所有檔案。
 
 `state.json` 裡的 `report_key` 是各 agent 回報時用的對應金鑰，用來把 `reports/` 的編號換回專案。換掉它，舊的回報就對不回來。專案改過名字時，把舊的 `擁有者/repo名稱` 加進該專案的 `aliases`。
 

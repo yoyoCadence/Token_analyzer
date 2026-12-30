@@ -2,10 +2,13 @@
 """Daily snapshot of Claude Code session usage.
 
   snapshot.py plan    --state S              which sessions still need get_session
-  snapshot.py clone   --state S --repos DIR  fetch commit history (no file contents)
+  snapshot.py clone   --state S --repos DIR  fetch commit history and file names (no contents)
   snapshot.py ingest  --state S --repos DIR --site DIR
                                              update the private state, write the public
                                              snapshot and the private dashboard data
+  snapshot.py share   --state S --site DIR --out DIR
+                                             copy of the dashboard data for other people:
+                                             codes and numbers only
   snapshot.py leakcheck --state S            stop if any private name would be published
 
 The state file maps codes to real names. It is private: keep it out of this repository.
@@ -16,6 +19,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -135,6 +139,17 @@ def session_kind(session, coordinator):
     return "local" if session.get("environment_kind") == "bridge" else "cloud"
 
 
+def session_details(session):
+    """What only the private dashboard shows: how a session ran and where it stands."""
+    context, meta = session.get("session_context") or {}, session.get("external_metadata") or {}
+    turn, used = session.get("post_turn_summary") or {}, meta.get("context_usage") or {}
+    return {"effort": context.get("effort_level") or "",
+            "state": session.get("status_bucket", "").replace("SESSION_STATUS_BUCKET_", "").lower(),
+            "needs": turn.get("needs_action") or (turn.get("status_detail") or "" if turn.get("status_category") == "failed" else ""),
+            "branch": next(iter((meta.get("current_branches") or {}).values()), ""),
+            "context": [used["used_tokens"], used["max_tokens"]] if used.get("max_tokens") else None}
+
+
 def update_sessions(state, fetched, coordinator, at):
     changed, anomalies = 0, []
     for sid, session in fetched.items():
@@ -158,6 +173,7 @@ def update_sessions(state, fetched, coordinator, at):
             "model": (session.get("external_metadata") or {}).get("last_served_model") or context.get("model") or "",
             "created": session["created_at"][:19] + "Z", "updated": session["updated_at"],
             "summary": (session.get("post_turn_summary") or {}).get("recent_action") or entry.get("summary", ""),
+            **session_details(session),
         })
         usage = c.usage_of(session)
         if not usage:
@@ -174,6 +190,20 @@ def update_sessions(state, fetched, coordinator, at):
 
 # ---------- commits ----------
 
+CLONE_FILTER = "blob:none"  # commits and file names, no file contents
+TRAILER = re.compile(r"(?im)^(?:co-authored-by|signed-off-by|claude-session):.*$|^.*generated with \[?claude code.*$|^https://claude\.ai/code/\S+$")
+
+
+def tidy_body(body):
+    return re.sub(r"\n{3,}", "\n\n", TRAILER.sub("", body)).strip()[:2000]
+
+
+def areas(files):
+    """The folders a commit touched most, two levels deep."""
+    count = collections.Counter("/".join(f.split("/")[:-1][:2]) or "(根目錄)" for f in files)
+    return [f"{name} ({n})" for name, n in count.most_common(5)]
+
+
 def clone_all(state, folder):
     os.makedirs(folder, exist_ok=True)
     failed = []
@@ -183,10 +213,14 @@ def clone_all(state, folder):
         if repo.startswith("@") or project.get("host", "github.com") != "github.com":
             continue
         path = os.path.join(folder, code + ".git")
+        kept = subprocess.run(["git", "-C", path, "config", "remote.origin.partialclonefilter"],
+                              capture_output=True, text=True).stdout.strip() if os.path.isdir(path) else ""
+        if os.path.isdir(path) and kept != CLONE_FILTER:
+            shutil.rmtree(path)  # an older clone without file names
         if os.path.isdir(path):
             command = ["git", "-C", path, "fetch", "-q", "--prune", "origin", "+refs/heads/*:refs/heads/*"]
         else:
-            command = ["git", "clone", "-q", "--bare", "--filter=tree:0", f"https://github.com/{repo}", path]
+            command = ["git", "clone", "-q", "--bare", "--filter=" + CLONE_FILTER, f"https://github.com/{repo}", path]
         try:
             ok = subprocess.run(command, env=env, capture_output=True, timeout=600).returncode == 0
         except subprocess.TimeoutExpired:
@@ -202,14 +236,16 @@ def read_commits(state, folder):
     by_code = {}
     for path in sorted(glob.glob(os.path.join(folder, "P*.git"))):
         code = os.path.basename(path)[:-4]
-        text = subprocess.run(["git", "-C", path, "log", "--all", "--no-merges", "--format=%aI%x1f%s%x1f%b%x1e"],
-                              capture_output=True, text=True, errors="replace").stdout
+        text = subprocess.run(["git", "-C", path, "log", "--all", "--no-merges", "--no-renames", "--name-only",
+                               "--format=%x1e%aI%x1f%s%x1f%b%x1f%H%x1f"], capture_output=True, text=True, errors="replace",
+                              env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}).stdout
         seen = {}
         for record in text.split("\x1e"):
             parts = record.strip("\n").split("\x1f")
-            if len(parts) < 3:
+            if len(parts) < 5:
                 continue
-            when, subject, body = parts
+            when, subject, body, sha, files = parts
+            files = [f for f in files.split("\n") if f]
             links = re.findall(r"session_[A-Za-z0-9]{20,}", body)
             known = next((s for s in links if s in state["sessions"]), None)
             if known:
@@ -221,10 +257,14 @@ def read_commits(state, folder):
             else:
                 who = "unsigned"
             title = re.sub(r"\s*\(#\d+\)$", "", subject).strip()
+            pr = re.search(r"\(#(\d+)\)$", subject)
             old = seen.get(title)
+            pr = int(pr[1]) if pr else old["pr"] if old else 0
             rank = ["measured", "claude_elsewhere", "claude_unlinked", "unsigned"]
-            if old is None or rank.index(who) < rank.index(old["w"]):
-                seen[title] = {"p": code, "s": state["sessions"][known]["code"] if known else "",
+            if old is not None and rank.index(who) >= rank.index(old["w"]):
+                old["pr"] = pr
+            else:
+                seen[title] = {"h": sha[:10], "n": len(files), "pr": pr, "b": tidy_body(body), "a": areas(files), "p": code, "s": state["sessions"][known]["code"] if known else "",
                                "w": who, "d": when, "t": title, "k": c.classify(title, state["projects"][code].get("default_type"))}
         by_code[code] = list(seen.values())
     return by_code
@@ -276,7 +316,7 @@ def daily_deltas(state):
     balance, unless the session began after the previous run. When days were missed, the
     increase belongs to all of them together: from is the first day it covers."""
     runs = [r["at"] for r in state["runs"]]
-    out = collections.defaultdict(lambda: [0, 0.0, None])
+    out = collections.defaultdict(lambda: [[0, 0, 0, 0], 0.0, None])
 
     def closes(at):
         return c.local_date((c.parse_time(at) - timedelta(hours=6)).isoformat())
@@ -291,16 +331,16 @@ def daily_deltas(state):
                     continue
                 before = [None, 0, 0, 0, 0, 0]
             day = closes(row[0])
-            key = day, entry["project"]
+            key = day, entry["project"], entry["code"]
             seen = [r["at"] for r in state["runs"] if r["at"] < row[0] and entry["code"] not in r.get("missing", [])]
             if seen:
                 start = (datetime.fromisoformat(closes(seen[-1])) + timedelta(days=1)).strftime("%Y-%m-%d")
                 if start < day:
                     out[key][2] = min(start, out[key][2] or start)
-            out[key][0] += sum(row[1:5]) - sum(before[1:5])
+            out[key][0] = [t + new - old for t, new, old in zip(out[key][0], row[1:5], before[1:5])]
             out[key][1] += row[5] - before[5]
-    return [{"date": d, "p": p, "tokens": t, "usd": round(u, 4), **({"from": f} if f else {})}
-            for (d, p), (t, u, f) in sorted(out.items())]
+    return [{"date": d, "p": p, "s": s, "u": t, "usd": round(u, 4), **({"from": f} if f else {})}
+            for (d, p, s), (t, u, f) in sorted(out.items())]
 
 
 def public_snapshot(state, date, root=ROOT):
@@ -355,11 +395,37 @@ def site_data(state, commits):
                          "kind": entry["kind"], "status": entry["status"], "model": entry["model"],
                          "created": entry["created"], "updated": entry["updated"][:19] + "Z",
                          "note": entry.get("note", ""), "summary": entry.get("summary", ""),
+                         **{k: entry.get(k) for k in ("effort", "state", "needs", "branch", "context")},
                          "commits": count.get(entry["code"], 0), "u": past[-1][1:] if past else None,
                          "parts": cost_parts(state, entry, past[-1][1:] if past else None)})
-    return {"projects": [{"code": k, "label": v["label"], "repo": v["repo"]} for k, v in state["projects"].items()],
+    return {"projects": [{"code": k, "label": v["label"], "repo": v["repo"], "host": v.get("host", "github.com")} for k, v in state["projects"].items()],
             "sessions": sessions, "daily": daily_deltas(state), "runs": state["runs"][-60:],
-            "reports": agent_reports(state), "report_key": state.get("report_key", ""), "stale_repos": state.get("stale_repos", [])}
+            "reports": agent_reports(state), "report_key": state.get("report_key", ""),
+            "home": state.get("home", ""), "stale_repos": state.get("stale_repos", [])}
+
+
+def build_site(state, folder, repos, at):
+    """Write the dashboard's data files. Projects that cannot be read keep their earlier commits."""
+    old_path = os.path.join(folder, "commits.json")
+    commits = collections.defaultdict(list)
+    for item in load(old_path) if os.path.exists(old_path) else []:
+        commits[item["p"]].append(item)
+    fresh = read_commits(state, repos) if repos else {}
+    commits.update(fresh)
+    state["stale_repos"] = [k for k, v in state["projects"].items() if not v["repo"].startswith("@") and v.get("host", "github.com") == "github.com" and k not in fresh]
+    # A commit made after the snapshot was not paid for by the cost that the snapshot read.
+    flat = [x for items in commits.values() for x in items if c.parse_time(x["d"]) <= c.parse_time(at)]
+    spread_cost(state, flat)
+    flat.sort(key=lambda x: (x["p"], x["d"]))
+    # Commit messages are long, so they stand in a file of their own that the page loads on demand.
+    detail_path = os.path.join(folder, "details.json")
+    details = {d["h"]: d for d in (load(detail_path) if os.path.exists(detail_path) else [])}
+    details.update({x["h"]: {"h": x["h"], "b": x.pop("b"), "a": x.pop("a")} for x in flat if "b" in x})
+    used = {x.get("h") for x in flat}
+    save(detail_path, [d for h, d in sorted(details.items()) if h in used and (d["b"] or d["a"])], records=True)
+    save(old_path, flat, records=True)
+    save(os.path.join(folder, "data.json"), {"at": at, **site_data(state, flat)})
+    return flat
 
 
 def private_words(state):
@@ -373,10 +439,40 @@ def private_words(state):
     return {w for w in words if len(w) >= 4 and w.lower() not in {m.lower() for m in mine}}
 
 
+def private_rules(state):
+    return {w: re.compile(r"(?<![A-Za-z0-9])" + re.escape(w) + r"(?![A-Za-z0-9])", re.I) for w in private_words(state)}
+
+
+# Anyone who can open a page can read the data files beside it, whether or not the page shows
+# them. So the copy for other people is built from this list, and nothing else gets in.
+SHARED = {"daily": ("date", "from", "p", "s", "u", "usd"),
+          "runs": ("at", "listed", "changed", "missing", "more_pages", "anomalies"),
+          "reports": ("reporter", "project", "agent", "kind", "date", "input_tokens", "output_tokens",
+                      "cache_write_tokens", "cache_read_tokens", "cost_usd"),
+          "sessions": ("code", "p", "kind", "commits", "u", "parts")}
+
+
+def shared_copy(state, data, commits):
+    """The dashboard with codes in place of names: no titles, no work details, no session ids,
+    no report key. Times become dates, since an exact time can be matched to a public commit."""
+    def pick(row, keys):
+        return {k: row[k] for k in keys if k in row}
+    out = {"at": data["at"], "stale_repos": data["stale_repos"],
+           **{k: [pick(r, keys) for r in data[k]] for k, keys in SHARED.items()},
+           "projects": [{"code": p["code"], "label": p["label"] if p["repo"].startswith("@") else p["code"]} for p in data["projects"]]}
+    for row, full in zip(out["sessions"], data["sessions"]):
+        row.update(title=row["code"], updated=c.local_date(full["updated"]))
+    items = [{**pick(x, ("p", "s", "w", "k", "e", "r", "q")), "d": c.local_date(x["d"])} for x in commits]
+    text = json.dumps([out, items], ensure_ascii=False)
+    if any(s in text for s in state["sessions"]) or any(rx.search(text) for rx in private_rules(state).values()):
+        raise ValueError("the shared copy holds a private name, a session id or the report key")
+    return out, items
+
+
 def leakcheck(state, root=ROOT):
     names = subprocess.run(["git", "-C", root, "ls-files", "-co", "--exclude-standard"],
                            capture_output=True, text=True).stdout.split("\n")
-    words = {w: re.compile(r"(?<![A-Za-z0-9])" + re.escape(w) + r"(?![A-Za-z0-9])", re.I) for w in private_words(state)}
+    words = private_rules(state)
     found = []
     for name in filter(None, names):
         path = os.path.join(root, name)
@@ -390,10 +486,11 @@ def leakcheck(state, root=ROOT):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("step", choices=["plan", "clone", "ingest", "leakcheck"])
+    parser.add_argument("step", choices=["plan", "clone", "ingest", "share", "leakcheck"])
     parser.add_argument("--state", required=True)
     parser.add_argument("--repos")
     parser.add_argument("--site")
+    parser.add_argument("--out", help="share: folder for the copy that other people may read")
     parser.add_argument("--logs")
     args = parser.parse_args(argv)
     state = load(args.state)
@@ -403,6 +500,16 @@ def main(argv=None):
         found = leakcheck(state) + validate.check_tree()
         print("\n".join(found) or "ok: nothing private in the public files")
         sys.exit(1 if found else 0)
+
+    if args.step == "share":
+        if not args.site or not args.out or os.path.abspath(args.site) == os.path.abspath(args.out):
+            sys.exit("share needs --site and a different --out folder.")
+        data, commits = shared_copy(state, *(load(os.path.join(args.site, n)) for n in ("data.json", "commits.json")))
+        os.makedirs(args.out, exist_ok=True)
+        save(os.path.join(args.out, "data.json"), data)
+        save(os.path.join(args.out, "commits.json"), commits, records=True)
+        print(f"Shared copy of {data['at']}: {len(data['sessions'])} sessions, {len(commits)} commits, codes only.")
+        return
 
     if args.step == "clone":
         failed = clone_all(state, args.repos)
@@ -431,19 +538,7 @@ def main(argv=None):
     state["runs"].append({"at": at, "listed": len(listed), "fetched": len(fetched), "changed": changed,
                           "missing": [code.get(s, "new") for s in todo], "more_pages": bool(more),
                           "anomalies": anomalies})
-    folder = args.site
-    old_path = os.path.join(folder, "commits.json")
-    commits = collections.defaultdict(list)
-    for item in load(old_path) if os.path.exists(old_path) else []:
-        commits[item["p"]].append(item)
-    fresh = read_commits(state, args.repos) if args.repos else {}
-    commits.update(fresh)
-    state["stale_repos"] = [k for k, v in state["projects"].items() if not v["repo"].startswith("@") and v.get("host", "github.com") == "github.com" and k not in fresh]
-    flat = [x for items in commits.values() for x in items]
-    spread_cost(state, flat)
-    flat.sort(key=lambda x: (x["p"], x["d"]))
-    save(old_path, flat, records=True)
-    save(os.path.join(folder, "data.json"), {"at": at, **site_data(state, flat)})
+    flat = build_site(state, args.site, args.repos, at)
     save(args.state, state)
     path = public_snapshot(state, c.local_date(at))
     print(f"{changed} sessions changed; missing {len(todo)}; anomalies {anomalies or 'none'}; {len(flat)} commits; wrote {path}")
