@@ -306,6 +306,19 @@ class Snapshot(unittest.TestCase):
         with self.assertRaises(ValueError):
             snapshot.shared_copy(state, data, work)
 
+    def test_widget_data_has_the_last_day_the_usual_day_and_averages(self):
+        def s(code, usd):
+            return {"code": code, "id": "session_" + code, "p": "P01", "title": "\u26a1 Chat " + code, "kind": "cloud", "u": [0, 0, 0, 0, usd]}
+        data = {"at": "t", "projects": [{"code": "P01", "label": "App"}], "sessions": [s("A", 30), s("B", 5)],
+                "daily": [{"date": "2026-01-01", "p": "P01", "s": "A", "usd": 8},
+                          {"date": "2026-01-03", "from": "2026-01-02", "p": "P01", "s": "A", "usd": 4},
+                          {"date": "2026-01-04", "p": "P01", "s": "A", "usd": 2}, {"date": "2026-01-04", "p": "P01", "s": "B", "usd": 5}]}
+        got = snapshot.widget_data(data)
+        self.assertEqual((got["day"], got["from"], got["usd"], got["usual"], got["total"]), ("2026-01-04", "2026-01-04", 7, 4, 35))
+        self.assertEqual([(d["usd"], d["even"]) for d in got["days"]], [(8, False), (2, True), (2, True), (7, False)])
+        self.assertEqual([(i["name"], i["usd"]) for i in got["items"]], [("Chat B", 5), ("Chat A", 2)])
+        self.assertEqual(snapshot.widget_data({**data, "daily": []})["items"], [])
+
     def test_commit_details_drop_attribution_and_name_the_folders(self):
         with tempfile.TemporaryDirectory() as folder:
             repo = folder + "/P01.git"

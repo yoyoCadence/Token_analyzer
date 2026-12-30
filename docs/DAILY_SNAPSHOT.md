@@ -40,6 +40,14 @@
 
    只發布 `$W/share` 裡的 `data.json` 和 `commits.json`。這一步失敗就不要更新分享版。**`$W/state.json` 和 `$W/site` 的檔案絕對不能放到分享版**：打得開頁面的人，讀得到旁邊的所有檔案。
 
+10. 使用者手機上的**桌面小工具**顯示最後一天的花費。產生它的資料，再發布到小工具的頁面：
+
+    ```bash
+    python3 tools/snapshot.py widget --state $W/state.json --site $W/site --out $W/widget
+    ```
+
+    只發布 `$W/widget/data.json`，不要動小工具的其他檔案。裡面有對話名稱，所以小工具的頁面必須只有使用者本人能開。快照失敗時不要更新：小工具會自己顯示數字多久沒更新。
+
 `state.json` 裡的 `report_key` 是各 agent 回報時用的對應金鑰，用來把 `reports/` 的編號換回專案。換掉它，舊的回報就對不回來。專案改過名字時，把舊的 `擁有者/repo名稱` 加進該專案的 `aliases`。
 
 排程漏跑時不要補造快照。漏掉那幾天的增加量會合併成一筆，看板會標示起訖日期。

@@ -9,6 +9,8 @@
   snapshot.py share   --state S --site DIR --out DIR
                                              copy of the dashboard data for other people:
                                              codes and numbers only
+  snapshot.py widget  --state S --site DIR --out DIR
+                                             the few numbers that the phone widget shows (private)
   snapshot.py leakcheck --state S            stop if any private name would be published
 
 The state file maps codes to real names. It is private: keep it out of this repository.
@@ -469,6 +471,43 @@ def shared_copy(state, data, commits):
     return out, items
 
 
+def widget_data(data):
+    """The latest day for the phone: its cost, the usual day, where it went, and the last 7 days.
+    A day inside a period without snapshots gets the period's average, marked even."""
+    def day(n):
+        return datetime.fromisoformat(n)
+    spans = collections.defaultdict(lambda: [None, 0.0])
+    for row in data["daily"]:
+        span = spans[row["date"]]
+        span[0], span[1] = min(row.get("from", row["date"]), span[0] or row["date"]), span[1] + row["usd"]
+    out = {"at": data["at"], "from": "", "day": "", "usd": 0, "usual": 0, "days": [], "items": [],
+           "total": round(sum(s["u"][4] for s in data["sessions"] if s["u"]), 2)}
+    names = {p["code"]: p["label"] for p in data["projects"]}
+    if not spans:
+        return out
+    last, each = max(spans), {}
+    for end, (start, usd) in spans.items():
+        n = (day(end) - day(start)).days + 1
+        for i in range(n):
+            each[(day(start) + timedelta(days=i)).strftime("%Y-%m-%d")] = (usd / n, n > 1)
+    others = [v for k, (v, _) in each.items() if not spans[last][0] <= k <= last]
+    out.update({"from": spans[last][0], "day": last, "usd": round(spans[last][1], 2),
+                "usual": round(sum(others) / len(others), 2) if others else 0})
+    for i in range(6, -1, -1):
+        key = (day(last) - timedelta(days=i)).strftime("%Y-%m-%d")
+        if key in each:
+            out["days"].append({"day": key, "usd": round(each[key][0], 2), "even": each[key][1]})
+    by, known = collections.Counter(), {s["code"]: s for s in data["sessions"]}
+    for row in data["daily"]:
+        if row["date"] == last:
+            by[row["s"]] += row["usd"]
+    for code, usd in by.most_common(8):
+        s = known[code]
+        out["items"].append({"name": re.sub(r"^[^\w(「『]+|\s*\([^()]*\)$", "", s["title"])[:40], "project": names[s["p"]][:40], "usd": round(usd, 2),
+                             "link": "" if s["kind"] == "local" else "https://claude.ai/code/" + s["id"]})
+    return out
+
+
 def leakcheck(state, root=ROOT):
     names = subprocess.run(["git", "-C", root, "ls-files", "-co", "--exclude-standard"],
                            capture_output=True, text=True).stdout.split("\n")
@@ -486,7 +525,7 @@ def leakcheck(state, root=ROOT):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("step", choices=["plan", "clone", "ingest", "share", "leakcheck"])
+    parser.add_argument("step", choices=["plan", "clone", "ingest", "share", "widget", "leakcheck"])
     parser.add_argument("--state", required=True)
     parser.add_argument("--repos")
     parser.add_argument("--site")
@@ -509,6 +548,12 @@ def main(argv=None):
         save(os.path.join(args.out, "data.json"), data)
         save(os.path.join(args.out, "commits.json"), commits, records=True)
         print(f"Shared copy of {data['at']}: {len(data['sessions'])} sessions, {len(commits)} commits, codes only.")
+        return
+
+    if args.step == "widget":
+        doc = widget_data(load(os.path.join(args.site, "data.json")))
+        save(os.path.join(args.out, "data.json"), doc)
+        print(f"Widget data: {doc['day'] or 'no day yet'}, ${doc['usd']}, {len(doc['items'])} sessions, {len(doc['days'])} days.")
         return
 
     if args.step == "clone":
