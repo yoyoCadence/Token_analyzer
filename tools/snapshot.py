@@ -312,6 +312,16 @@ def spread_cost(state, commits):
 
 # ---------- outputs ----------
 
+def closes(at):
+    """The day that a moment belongs to: a day ends at six in the morning, Taipei."""
+    return c.local_date((c.parse_time(at) - timedelta(hours=6)).isoformat())
+
+
+def days_between(first, last):
+    start, n = datetime.fromisoformat(first), (datetime.fromisoformat(last) - datetime.fromisoformat(first)).days
+    return [(start + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(n + 1)]
+
+
 def daily_deltas(state):
     """Measured increase between two snapshots, by date in Taipei. A snapshot taken before six
     in the morning closes the day before. The first snapshot of a session is a starting
@@ -320,8 +330,6 @@ def daily_deltas(state):
     runs = [r["at"] for r in state["runs"]]
     out = collections.defaultdict(lambda: [[0, 0, 0, 0], 0.0, None])
 
-    def closes(at):
-        return c.local_date((c.parse_time(at) - timedelta(hours=6)).isoformat())
     for sid, rows in state["history"].items():
         entry = state["sessions"][sid]
         for i, row in enumerate(rows):
@@ -343,6 +351,45 @@ def daily_deltas(state):
             out[key][1] += row[5] - before[5]
     return [{"date": d, "p": p, "s": s, "u": t, "usd": round(u, 4), **({"from": f} if f else {})}
             for (d, p, s), (t, u, f) in sorted(out.items())]
+
+
+def day_series(state, commits):
+    """The cost and tokens of every session on every day. A day with its own snapshots is
+    measured. What came before the first snapshot, and what missed days share, is measured
+    only as a sum: it goes to the days of the session's commits, by their estimated cost, or
+    evenly to the days on which the session was open. Those rows carry est."""
+    weight = collections.defaultdict(collections.Counter)
+    for x in commits:
+        if x["s"]:
+            weight[x["s"]][closes(x["d"])] += x["e"]
+    measured = collections.defaultdict(list)
+    for row in daily_deltas(state):
+        measured[row["s"]].append(row)
+    out = []
+
+    def spread(entry, values, first, last):
+        share = {d: w for d, w in weight[entry["code"]].items() if first <= d <= last and w > 0}
+        if not share:
+            begin = min(last, max(first, closes(entry["created"])))
+            share = dict.fromkeys(days_between(begin, max(begin, min(last, closes(entry["updated"])))), 1)
+        left, total = list(values), sum(share.values())
+        for i, (d, w) in enumerate(sorted(share.items())):
+            part = left if i == len(share) - 1 else [round(v * w / total, 0 if n < 4 else 4) for n, v in enumerate(values)]
+            left = [a - b for a, b in zip(left, part)]
+            out.append({"date": d, "p": entry["project"], "s": entry["code"], "u": [int(v) for v in part[:4]], "usd": round(part[4], 4), "est": 1})
+
+    for sid, rows in state["history"].items():
+        entry = state["sessions"][sid]
+        mine = measured[entry["code"]]
+        before = [t - sum([*r["u"], r["usd"]][i] for r in mine) for i, t in enumerate(rows[-1][1:])]
+        if before[4] > 0.005:
+            spread(entry, before, closes(entry["created"]), closes(rows[0][0]))
+        for row in mine:
+            if "from" in row:
+                spread(entry, [*row["u"], row["usd"]], row["from"], row["date"])
+            else:
+                out.append(row)
+    return sorted(out, key=lambda r: (r["date"], r["p"], r["s"], r.get("est", 0)))
 
 
 def public_snapshot(state, date, root=ROOT):
@@ -401,7 +448,7 @@ def site_data(state, commits):
                          "commits": count.get(entry["code"], 0), "u": past[-1][1:] if past else None,
                          "parts": cost_parts(state, entry, past[-1][1:] if past else None)})
     return {"projects": [{"code": k, "label": v["label"], "repo": v["repo"], "host": v.get("host", "github.com")} for k, v in state["projects"].items()],
-            "sessions": sessions, "daily": daily_deltas(state), "runs": state["runs"][-60:],
+            "sessions": sessions, "daily": daily_deltas(state), "series": day_series(state, commits), "runs": state["runs"][-60:],
             "reports": agent_reports(state), "report_key": state.get("report_key", ""),
             "home": state.get("home", ""), "stale_repos": state.get("stale_repos", [])}
 
@@ -448,6 +495,7 @@ def private_rules(state):
 # Anyone who can open a page can read the data files beside it, whether or not the page shows
 # them. So the copy for other people is built from this list, and nothing else gets in.
 SHARED = {"daily": ("date", "from", "p", "s", "u", "usd"),
+          "series": ("date", "p", "s", "u", "usd", "est"),
           "runs": ("at", "listed", "changed", "missing", "more_pages", "anomalies"),
           "reports": ("reporter", "project", "agent", "kind", "date", "input_tokens", "output_tokens",
                       "cache_write_tokens", "cache_read_tokens", "cost_usd"),
@@ -473,32 +521,23 @@ def shared_copy(state, data, commits):
 
 def widget_data(data):
     """The latest day for the phone: its cost, the usual day, where it went, and the last 7 days.
-    A day inside a period without snapshots gets the period's average, marked even."""
-    def day(n):
-        return datetime.fromisoformat(n)
-    spans = collections.defaultdict(lambda: [None, 0.0])
-    for row in data["daily"]:
-        span = spans[row["date"]]
-        span[0], span[1] = min(row.get("from", row["date"]), span[0] or row["date"]), span[1] + row["usd"]
+    The usual day is the average of the 30 days before it. A day that is estimated is marked even."""
+    cost, est = collections.Counter(), collections.Counter()
+    for row in data["series"]:
+        cost[row["date"]] += row["usd"]
+        est[row["date"]] += row["usd"] if row.get("est") else 0
     out = {"at": data["at"], "from": "", "day": "", "usd": 0, "usual": 0, "days": [], "items": [],
            "total": round(sum(s["u"][4] for s in data["sessions"] if s["u"]), 2)}
-    names = {p["code"]: p["label"] for p in data["projects"]}
-    if not spans:
+    if not cost:
         return out
-    last, each = max(spans), {}
-    for end, (start, usd) in spans.items():
-        n = (day(end) - day(start)).days + 1
-        for i in range(n):
-            each[(day(start) + timedelta(days=i)).strftime("%Y-%m-%d")] = (usd / n, n > 1)
-    others = [v for k, (v, _) in each.items() if not spans[last][0] <= k <= last]
-    out.update({"from": spans[last][0], "day": last, "usd": round(spans[last][1], 2),
-                "usual": round(sum(others) / len(others), 2) if others else 0})
-    for i in range(6, -1, -1):
-        key = (day(last) - timedelta(days=i)).strftime("%Y-%m-%d")
-        if key in each:
-            out["days"].append({"day": key, "usd": round(each[key][0], 2), "even": each[key][1]})
+    last = max(cost)
+    past = days_between(min(cost), last)[:-1][-30:]
+    out.update({"from": last, "day": last, "usd": round(cost[last], 2),
+                "usual": round(sum(cost[d] for d in past) / len(past), 2) if past else 0})
+    out["days"] = [{"day": d, "usd": round(cost[d], 2), "even": est[d] > 0.01 * cost[d]} for d in [*past[-6:], last]]
     by, known = collections.Counter(), {s["code"]: s for s in data["sessions"]}
-    for row in data["daily"]:
+    names = {p["code"]: p["label"] for p in data["projects"]}
+    for row in data["series"]:
         if row["date"] == last:
             by[row["s"]] += row["usd"]
     for code, usd in by.most_common(8):

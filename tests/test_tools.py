@@ -211,6 +211,21 @@ class Snapshot(unittest.TestCase):
         state["runs"][1]["missing"] = ["S001"]  # unless that run could not read this session
         self.assertEqual(snapshot.daily_deltas(state)[0]["from"], "2026-01-03")
 
+    def test_series_puts_every_dollar_on_a_day(self):
+        state = self.state()
+        ran = ["2026-01-05T02:00:00Z", "2026-01-05T21:17:00Z", "2026-01-08T21:17:00Z"]  # 10:00 on the 5th, 05:17 on the 6th and on the 9th
+        for at, cost in zip(ran, (10, 14, 20)):
+            found = {"session_a": session("session_a", cost, created="2026-01-02T01:00:00Z", updated=at)}
+            snapshot.update_sessions(state, found, set(), at)
+            state["runs"].append({"at": at, "missing": []})
+        code = state["sessions"]["session_a"]["code"]
+        work = [{"s": code, "d": "2026-01-02T03:00:00Z", "e": 3}, {"s": code, "d": "2026-01-03T20:00:00Z", "e": 1}]  # the second is at 04:00 on the 4th
+        got = [(r["date"], r["usd"], r.get("est", 0)) for r in snapshot.day_series(state, work)]
+        self.assertEqual(got, [("2026-01-02", 7.5, 1), ("2026-01-03", 2.5, 1), ("2026-01-05", 4, 0),
+                               ("2026-01-06", 2, 1), ("2026-01-07", 2, 1), ("2026-01-08", 2, 1)])
+        even = [(r["date"][-2:], r["usd"]) for r in snapshot.day_series(state, []) if r.get("est")]
+        self.assertEqual(even, [("02", 2.5), ("03", 2.5), ("04", 2.5), ("05", 2.5), ("06", 2), ("07", 2), ("08", 2)])
+
     def test_a_new_coordinator_is_found_and_filed_under_automation(self):
         now = c.parse_time("2026-01-03T00:00:00Z")
         chat = session("session_c", 1, origin="claude-in-hearth", session_context={"model": "m"})
@@ -292,6 +307,7 @@ class Snapshot(unittest.TestCase):
                  "projects": {"P01": {"repo": "me/secret-app", "label": "Secret-App"}}}
         data = {"at": "t", "report_key": KEY, "home": "https://x", "stale_repos": [], "runs": [], "reports": [],
                 "daily": [{"date": "2026-01-01", "p": "P01", "s": "S001", "u": [1, 2, 3, 4], "usd": 1}],
+                "series": [{"date": "2026-01-01", "p": "P01", "s": "S001", "u": [1, 2, 3, 4], "usd": 1, "est": 1, "title": "x"}],
                 "projects": [{"code": "P01", "label": "Secret-App", "repo": "me/secret-app"},
                              {"code": "P02", "label": "Automation", "repo": "@automation"}],
                 "sessions": [{"code": "S001", "id": sid, "p": "P01", "title": "My private chat", "model": "m", "summary": "x",
@@ -302,22 +318,22 @@ class Snapshot(unittest.TestCase):
         self.assertEqual(out["sessions"], [{"code": "S001", "p": "P01", "u": None, "title": "S001", "updated": "2026-01-02"}])
         self.assertEqual(commits, [{"p": "P01", "s": "S001", "w": "measured", "k": "fix", "e": 1, "d": "2026-01-02"}])
         self.assertFalse({"report_key", "home"} & set(out))
+        self.assertNotIn("title", out["series"][0])
         data["reports"] = [{"reporter": "secret-app"}]
         with self.assertRaises(ValueError):
             snapshot.shared_copy(state, data, work)
 
-    def test_widget_data_has_the_last_day_the_usual_day_and_averages(self):
+    def test_widget_data_has_the_last_day_and_the_usual_day(self):
         def s(code, usd):
             return {"code": code, "id": "session_" + code, "p": "P01", "title": "\u26a1 Chat " + code, "kind": "cloud", "u": [0, 0, 0, 0, usd]}
         data = {"at": "t", "projects": [{"code": "P01", "label": "App"}], "sessions": [s("A", 30), s("B", 5)],
-                "daily": [{"date": "2026-01-01", "p": "P01", "s": "A", "usd": 8},
-                          {"date": "2026-01-03", "from": "2026-01-02", "p": "P01", "s": "A", "usd": 4},
-                          {"date": "2026-01-04", "p": "P01", "s": "A", "usd": 2}, {"date": "2026-01-04", "p": "P01", "s": "B", "usd": 5}]}
+                "series": [{"date": "2026-01-01", "p": "P01", "s": "A", "usd": 8}, {"date": "2026-01-03", "p": "P01", "s": "A", "usd": 4, "est": 1},
+                           {"date": "2026-01-04", "p": "P01", "s": "A", "usd": 2}, {"date": "2026-01-04", "p": "P01", "s": "B", "usd": 5}]}
         got = snapshot.widget_data(data)
         self.assertEqual((got["day"], got["from"], got["usd"], got["usual"], got["total"]), ("2026-01-04", "2026-01-04", 7, 4, 35))
-        self.assertEqual([(d["usd"], d["even"]) for d in got["days"]], [(8, False), (2, True), (2, True), (7, False)])
+        self.assertEqual([(d["usd"], d["even"]) for d in got["days"]], [(8, False), (0, False), (4, True), (7, False)])
         self.assertEqual([(i["name"], i["usd"]) for i in got["items"]], [("Chat B", 5), ("Chat A", 2)])
-        self.assertEqual(snapshot.widget_data({**data, "daily": []})["items"], [])
+        self.assertEqual(snapshot.widget_data({**data, "series": []})["items"], [])
 
     def test_commit_details_drop_attribution_and_name_the_folders(self):
         with tempfile.TemporaryDirectory() as folder:
