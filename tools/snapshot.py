@@ -310,12 +310,52 @@ def spread_cost(state, commits):
                 item[key] = round(cost * weight / sum(weights), 4)
 
 
+# ---------- other accounts ----------
+
+ACCOUNT_CODE = re.compile(r"^[B-Z]-P\d+$")
+
+
+def with_accounts(state, commits, at, root=ROOT):
+    """The state plus the Claude accounts that report their totals to reports/. Their sessions
+    are not known one by one, so each account has one entry per project, with a code such as
+    B-P07. The commits whose session this account cannot find are taken as that account's
+    work. The saved state never holds any of this."""
+    for x in commits:
+        if ACCOUNT_CODE.match(x["s"]):  # commits kept from an earlier run
+            x.update(s="", w="claude_elsewhere")
+    reports, none = collections.defaultdict(list), next((k for k, v in state["projects"].items() if v["repo"] == c.NO_REPO), None)
+    for row in agent_reports(state, root):
+        if (row["agent"], row["kind"]) == ("claude-code-cloud", "cumulative") and row["date"] <= c.closes(at):
+            reports[row["reporter"]].append(row)
+    sessions, history, accounts = {}, {}, []
+    order = sorted(reports, key=lambda n: (min(r["date"] for r in reports[n]), n))
+    for letter, name in zip("BCDEFGH", order):
+        dates = sorted({r["date"] for r in reports[name]})
+        accounts.append({"a": letter, "reporter": name, "first": dates[0], "last": dates[-1]})
+        totals = collections.defaultdict(lambda: collections.defaultdict(lambda: [0, 0, 0, 0, 0.0, 0]))
+        for r in reports[name]:
+            code = r["project"] if r["project"] in state["projects"] else none
+            if code:
+                cell = totals[code][r["date"]]
+                for i, value in enumerate([*(int(r[t]) for t in c.TOKENS), float(r["cost_usd"] or 0), int(r["sessions"])]):
+                    cell[i] += value
+        work = [x for x in commits if x["w"] == "claude_elsewhere" and x["p"] in totals and c.closes(x["d"]) <= dates[-1]]
+        for x in work:
+            x.update(s=f"{letter}-{x['p']}", w="measured")
+        since = min([x["d"] for x in work] + [dates[0] + "T12:00:00Z"], key=c.parse_time)
+        for project, by_date in totals.items():
+            code, rows = f"{letter}-{project}", []
+            for d in dates:  # a total never falls: a report that missed a session is made good by the next one
+                old = rows[-1][1:] if rows else [0] * 5
+                rows.append([f"{d}T12:00:00Z", *(max(a, b) for a, b in zip(by_date[d][:5], old))])
+            history[code] = rows
+            sessions[code] = {"code": code, "project": project, "title": "", "kind": "account", "status": "measured", "model": "",
+                              "created": since, "updated": rows[-1][0],
+                              "a": letter, "n": max(v[5] for v in by_date.values()), "runs": [{"at": r[0]} for r in rows]}
+    return {**state, "sessions": {**state["sessions"], **sessions}, "history": {**state["history"], **history}, "accounts": accounts}
+
+
 # ---------- outputs ----------
-
-def closes(at):
-    """The day that a moment belongs to: a day ends at six in the morning, Taipei."""
-    return c.local_date((c.parse_time(at) - timedelta(hours=6)).isoformat())
-
 
 def days_between(first, last):
     start, n = datetime.fromisoformat(first), (datetime.fromisoformat(last) - datetime.fromisoformat(first)).days
@@ -327,24 +367,24 @@ def daily_deltas(state):
     in the morning closes the day before. The first snapshot of a session is a starting
     balance, unless the session began after the previous run. When days were missed, the
     increase belongs to all of them together: from is the first day it covers."""
-    runs = [r["at"] for r in state["runs"]]
     out = collections.defaultdict(lambda: [[0, 0, 0, 0], 0.0, None])
 
     for sid, rows in state["history"].items():
         entry = state["sessions"][sid]
+        runs = entry.get("runs") or state["runs"]
         for i, row in enumerate(rows):
             if i:
                 before = rows[i - 1]
             else:
-                earlier = [r for r in runs if r < row[0]]
+                earlier = [r["at"] for r in runs if r["at"] < row[0]]
                 if not earlier or c.parse_time(entry["created"]) < c.parse_time(earlier[-1]):
                     continue
                 before = [None, 0, 0, 0, 0, 0]
-            day = closes(row[0])
+            day = c.closes(row[0])
             key = day, entry["project"], entry["code"]
-            seen = [r["at"] for r in state["runs"] if r["at"] < row[0] and entry["code"] not in r.get("missing", [])]
+            seen = [r["at"] for r in runs if r["at"] < row[0] and entry["code"] not in r.get("missing", [])]
             if seen:
-                start = (datetime.fromisoformat(closes(seen[-1])) + timedelta(days=1)).strftime("%Y-%m-%d")
+                start = (datetime.fromisoformat(c.closes(seen[-1])) + timedelta(days=1)).strftime("%Y-%m-%d")
                 if start < day:
                     out[key][2] = min(start, out[key][2] or start)
             out[key][0] = [t + new - old for t, new, old in zip(out[key][0], row[1:5], before[1:5])]
@@ -361,17 +401,22 @@ def day_series(state, commits):
     weight = collections.defaultdict(collections.Counter)
     for x in commits:
         if x["s"]:
-            weight[x["s"]][closes(x["d"])] += x["e"]
+            weight[x["s"]][c.closes(x["d"])] += x["e"]
+            if ACCOUNT_CODE.match(x["s"]):
+                weight[x["s"][0]][c.closes(x["d"])] += x["e"]
     measured = collections.defaultdict(list)
     for row in daily_deltas(state):
         measured[row["s"]].append(row)
     out = []
 
     def spread(entry, values, first, last):
-        share = {d: w for d, w in weight[entry["code"]].items() if first <= d <= last and w > 0}
+        for key in (entry["code"], entry.get("a")):  # an account's project without commits follows its other work
+            share = {d: w for d, w in weight[key].items() if first <= d <= last and w > 0}
+            if share:
+                break
         if not share:
-            begin = min(last, max(first, closes(entry["created"])))
-            share = dict.fromkeys(days_between(begin, max(begin, min(last, closes(entry["updated"])))), 1)
+            begin = min(last, max(first, c.closes(entry["created"])))
+            share = dict.fromkeys(days_between(begin, max(begin, min(last, c.closes(entry["updated"])))), 1)
         left, total = list(values), sum(share.values())
         for i, (d, w) in enumerate(sorted(share.items())):
             part = left if i == len(share) - 1 else [round(v * w / total, 0 if n < 4 else 4) for n, v in enumerate(values)]
@@ -383,11 +428,11 @@ def day_series(state, commits):
         mine = measured[entry["code"]]
         before = [t - sum([*r["u"], r["usd"]][i] for r in mine) for i, t in enumerate(rows[-1][1:])]
         if before[4] > 0.005:
-            spread(entry, before, closes(entry["created"]), closes(rows[0][0]))
+            spread(entry, before, c.closes(entry["created"]), c.closes(rows[0][0]))
         for row in mine:
             if "from" in row:
                 spread(entry, [*row["u"], row["usd"]], row["from"], row["date"])
-            else:
+            elif row["usd"] or any(row["u"]):
                 out.append(row)
     return sorted(out, key=lambda r: (r["date"], r["p"], r["s"], r.get("est", 0)))
 
@@ -445,12 +490,13 @@ def site_data(state, commits):
                          "created": entry["created"], "updated": entry["updated"][:19] + "Z",
                          "note": entry.get("note", ""), "summary": entry.get("summary", ""),
                          **{k: entry.get(k) for k in ("effort", "state", "needs", "branch", "context")},
+                         **{k: entry[k] for k in ("a", "n") if k in entry},
                          "commits": count.get(entry["code"], 0), "u": past[-1][1:] if past else None,
                          "parts": cost_parts(state, entry, past[-1][1:] if past else None)})
     return {"projects": [{"code": k, "label": v["label"], "repo": v["repo"], "host": v.get("host", "github.com")} for k, v in state["projects"].items()],
             "sessions": sessions, "daily": daily_deltas(state), "series": day_series(state, commits), "runs": state["runs"][-60:],
             "reports": agent_reports(state), "report_key": state.get("report_key", ""),
-            "home": state.get("home", ""), "stale_repos": state.get("stale_repos", [])}
+            "home": state.get("home", ""), "accounts": state.get("accounts", []), "stale_repos": state.get("stale_repos", [])}
 
 
 def build_site(state, folder, repos, at):
@@ -464,7 +510,8 @@ def build_site(state, folder, repos, at):
     state["stale_repos"] = [k for k, v in state["projects"].items() if not v["repo"].startswith("@") and v.get("host", "github.com") == "github.com" and k not in fresh]
     # A commit made after the snapshot was not paid for by the cost that the snapshot read.
     flat = [x for items in commits.values() for x in items if c.parse_time(x["d"]) <= c.parse_time(at)]
-    spread_cost(state, flat)
+    full = with_accounts(state, flat, at)
+    spread_cost(full, flat)
     flat.sort(key=lambda x: (x["p"], x["d"]))
     # Commit messages are long, so they stand in a file of their own that the page loads on demand.
     detail_path = os.path.join(folder, "details.json")
@@ -473,7 +520,7 @@ def build_site(state, folder, repos, at):
     used = {x.get("h") for x in flat}
     save(detail_path, [d for h, d in sorted(details.items()) if h in used and (d["b"] or d["a"])], records=True)
     save(old_path, flat, records=True)
-    save(os.path.join(folder, "data.json"), {"at": at, **site_data(state, flat)})
+    save(os.path.join(folder, "data.json"), {"at": at, **site_data(full, flat)})
     return flat
 
 
@@ -499,7 +546,8 @@ SHARED = {"daily": ("date", "from", "p", "s", "u", "usd"),
           "runs": ("at", "listed", "changed", "missing", "more_pages", "anomalies"),
           "reports": ("reporter", "project", "agent", "kind", "date", "input_tokens", "output_tokens",
                       "cache_write_tokens", "cache_read_tokens", "cost_usd"),
-          "sessions": ("code", "p", "kind", "commits", "u", "parts")}
+          "accounts": ("a", "reporter", "first", "last"),
+          "sessions": ("code", "p", "kind", "commits", "u", "parts", "a", "n")}
 
 
 def shared_copy(state, data, commits):
@@ -521,29 +569,33 @@ def shared_copy(state, data, commits):
 
 def widget_data(data):
     """The latest day for the phone: its cost, the usual day, where it went, and the last 7 days.
-    The usual day is the average of the 30 days before it. A day that is estimated is marked even."""
+    The usual day is the average of the 30 days before it. A day that is estimated is marked even.
+    An account that has not reported the latest day is left out of the days, or that day would
+    look cheap beside the others. The total has every account."""
     cost, est = collections.Counter(), collections.Counter()
-    for row in data["series"]:
+    ends = {a["a"]: a["last"] for a in data.get("accounts", [])}
+    last = max((r["date"] for r in data["series"] if "-" not in r["s"]), default="")
+    series = [r for r in data["series"] if "-" not in r["s"] or ends[r["s"][0]] >= last]
+    for row in series:
         cost[row["date"]] += row["usd"]
         est[row["date"]] += row["usd"] if row.get("est") else 0
     out = {"at": data["at"], "from": "", "day": "", "usd": 0, "usual": 0, "days": [], "items": [],
            "total": round(sum(s["u"][4] for s in data["sessions"] if s["u"]), 2)}
     if not cost:
         return out
-    last = max(cost)
     past = days_between(min(cost), last)[:-1][-30:]
     out.update({"from": last, "day": last, "usd": round(cost[last], 2),
                 "usual": round(sum(cost[d] for d in past) / len(past), 2) if past else 0})
     out["days"] = [{"day": d, "usd": round(cost[d], 2), "even": est[d] > 0.01 * cost[d]} for d in [*past[-6:], last]]
     by, known = collections.Counter(), {s["code"]: s for s in data["sessions"]}
     names = {p["code"]: p["label"] for p in data["projects"]}
-    for row in data["series"]:
+    for row in series:
         if row["date"] == last:
             by[row["s"]] += row["usd"]
     for code, usd in by.most_common(8):
         s = known[code]
-        out["items"].append({"name": re.sub(r"^[^\w(「『]+|\s*\([^()]*\)$", "", s["title"])[:40], "project": names[s["p"]][:40], "usd": round(usd, 2),
-                             "link": "" if s["kind"] == "local" else "https://claude.ai/code/" + s["id"]})
+        out["items"].append({"name": f"另一個帳號 {s['n']} 個對話" if s["kind"] == "account" else re.sub(r"^[^\w(「『]+|\s*\([^()]*\)$", "", s["title"])[:40], "project": names[s["p"]][:40], "usd": round(usd, 2),
+                             "link": "" if s["kind"] in ("local", "account") else "https://claude.ai/code/" + s["id"]})
     return out
 
 

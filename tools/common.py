@@ -41,6 +41,11 @@ def local_date(text):
     return parse_time(text).astimezone(TAIPEI).strftime("%Y-%m-%d")
 
 
+def closes(text):
+    """The day that a moment belongs to: a day ends at six in the morning, Taipei."""
+    return local_date((parse_time(text) - timedelta(hours=6)).isoformat())
+
+
 # ---------- project ids in reports ----------
 
 NO_REPO = "@none"

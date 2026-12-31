@@ -1,4 +1,5 @@
 import contextlib
+import collections
 import importlib.util
 import io
 import json
@@ -226,6 +227,39 @@ class Snapshot(unittest.TestCase):
         even = [(r["date"][-2:], r["usd"]) for r in snapshot.day_series(state, []) if r.get("est")]
         self.assertEqual(even, [("02", 2.5), ("03", 2.5), ("04", 2.5), ("05", 2.5), ("06", 2), ("07", 2), ("08", 2)])
 
+    def test_another_account_gets_its_own_days_and_commits(self):
+        state = self.state()
+        state["report_key"] = KEY
+        state["projects"] = {"P01": {"repo": "me/app"}, "P02": {"repo": "me/quiet"}, "P03": {"repo": c.NO_REPO}}
+
+        def row(date, repo, cost, n=1):
+            return {"date": date, "project": c.repo_id(KEY, repo), "agent": "claude-code-cloud", "kind": "cumulative",
+                    **dict.fromkeys(c.TOKENS, int(cost * 10)), "cost_usd": cost, "cost_basis": "list_price", "sessions": n}
+        rows = [row("2026-01-05", "me/app", 10, 2), row("2026-01-05", "me/quiet", 4),
+                row("2026-01-06", "me/app", 13, 2), row("2026-01-06", "me/quiet", 1),
+                row("2026-01-07", "me/app", 14, 3), row("2026-01-07", "me/quiet", 5), row("2026-01-07", "me/unknown", 2),
+                row("2026-01-08", "me/app", 99)]  # the last one is after the snapshot
+        def commit(day, w="claude_elsewhere", s=""):
+            return {"p": "P01", "s": s, "w": w, "d": day + "T12:00:00+08:00", "t": "add login", "e": 0}
+        work = [commit("2026-01-02"), commit("2026-01-03"), commit("2026-01-03", "unsigned"), commit("2026-01-06", "measured", "B-P01")]
+        with tempfile.TemporaryDirectory() as root:
+            os.mkdir(root + "/reports")
+            c.write_csv(root + "/reports/cloud-abc123.csv", c.REPORT_FIELDS, rows)
+            full = snapshot.with_accounts(state, work, "2026-01-07T21:17:00Z", root)
+        self.assertEqual(full["accounts"], [{"a": "B", "reporter": "cloud-abc123", "first": "2026-01-05", "last": "2026-01-07"}])
+        self.assertEqual([x["s"] for x in work], ["B-P01", "B-P01", "", "B-P01"])
+        self.assertEqual((state["sessions"], full["sessions"]["B-P01"]["n"]), ({}, 3))
+        snapshot.spread_cost(full, work)
+        days = collections.defaultdict(list)
+        for r in snapshot.day_series(full, work):
+            days[r["s"]].append((r["date"][-2:], round(r["usd"], 2), r.get("est", 0)))
+        self.assertEqual([d for d, _, est in days["B-P01"] if est], ["02", "03"])
+        self.assertAlmostEqual(sum(u for _, u, est in days["B-P01"] if est), 10, 2)
+        self.assertEqual([x for x in days["B-P01"] if not x[2]], [("06", 3, 0), ("07", 1, 0)])
+        self.assertEqual([d for d, _, est in days["B-P02"] if est], ["02", "03"])  # no commits: follows the account's other work
+        self.assertEqual([x for x in days["B-P02"] if not x[2] and x[1]], [("07", 1, 0)])  # the dip on the 6th is not a refund
+        self.assertEqual(days["B-P03"][-1], ("07", 2, 0))  # first seen on the 7th, so all of it is new
+
     def test_a_new_coordinator_is_found_and_filed_under_automation(self):
         now = c.parse_time("2026-01-03T00:00:00Z")
         chat = session("session_c", 1, origin="claude-in-hearth", session_context={"model": "m"})
@@ -305,7 +339,7 @@ class Snapshot(unittest.TestCase):
         sid = "session_01AbCdEfGhIjKlMn"
         state = {"report_key": KEY, "sessions": {sid: {"title": "My private chat"}},
                  "projects": {"P01": {"repo": "me/secret-app", "label": "Secret-App"}}}
-        data = {"at": "t", "report_key": KEY, "home": "https://x", "stale_repos": [], "runs": [], "reports": [],
+        data = {"at": "t", "report_key": KEY, "home": "https://x", "stale_repos": [], "runs": [], "reports": [], "accounts": [],
                 "daily": [{"date": "2026-01-01", "p": "P01", "s": "S001", "u": [1, 2, 3, 4], "usd": 1}],
                 "series": [{"date": "2026-01-01", "p": "P01", "s": "S001", "u": [1, 2, 3, 4], "usd": 1, "est": 1, "title": "x"}],
                 "projects": [{"code": "P01", "label": "Secret-App", "repo": "me/secret-app"},
@@ -334,6 +368,13 @@ class Snapshot(unittest.TestCase):
         self.assertEqual([(d["usd"], d["even"]) for d in got["days"]], [(8, False), (0, False), (4, True), (7, False)])
         self.assertEqual([(i["name"], i["usd"]) for i in got["items"]], [("Chat B", 5), ("Chat A", 2)])
         self.assertEqual(snapshot.widget_data({**data, "series": []})["items"], [])
+        data["sessions"].append({**s("B-P01", 9), "kind": "account", "title": "", "n": 3})
+        data["series"].append({"date": "2026-01-03", "p": "P01", "s": "B-P01", "usd": 9})
+        late = snapshot.widget_data({**data, "accounts": [{"a": "B", "last": "2026-01-03"}]})
+        self.assertEqual((late["usd"], late["usual"], late["total"]), (7, 4, 44))  # it has not reported the 4th
+        data["series"].append({"date": "2026-01-04", "p": "P01", "s": "B-P01", "usd": 6})
+        full = snapshot.widget_data({**data, "accounts": [{"a": "B", "last": "2026-01-04"}]})
+        self.assertEqual((full["usd"], full["usual"], full["items"][0]["name"], full["items"][0]["link"]), (13, 7, "另一個帳號 3 個對話", ""))
 
     def test_commit_details_drop_attribution_and_name_the_folders(self):
         with tempfile.TemporaryDirectory() as folder:

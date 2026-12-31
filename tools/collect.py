@@ -296,7 +296,7 @@ def main(argv=None):
         if args.cost is not None:
             rows[0].update(cost_usd=f"{args.cost:.4f}", cost_basis=args.cost_basis)
     elif cloud:
-        sums, costs = collect_cloud(c.transcript_files(args.claude_logs), args.date or datetime.now(c.TAIPEI).strftime("%Y-%m-%d"))
+        sums, costs = collect_cloud(c.transcript_files(args.claude_logs), args.date or c.closes(datetime.now(c.TAIPEI).isoformat()))
         show(sums, "Claude Code cloud sessions of this account:")
         rows = report_rows(args.key, sums, "claude-code-cloud", "cumulative", costs)
     else:

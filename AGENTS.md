@@ -48,6 +48,15 @@
 
 6. 告訴使用者：涵蓋哪些專案和日期、各用了多少 token，以及哪些查不到。
 
+## 每天自動回報(只限 Claude Code 雲端)
+
+雲端只查得到每個 session 的累計值，所以每天回報一次，相減之後才有每天的用量。**使用者的訊息有要求時才建立排程**，而且要先成功回報過一次。
+
+1. 用 `list_triggers` 確認還沒有名為「每日 token 回報」的排程。已經有就不要再建。
+2. 用 `create_trigger` 建立，綁定目前這個對話，名稱「每日 token 回報」，時間 `CRON_TZ=Asia/Taipei 41 4 * * *`。這個時間要早於 05:17 的彙整，不要改晚。
+3. 排程內容寫：`git pull --rebase`；`list_sessions` 讀完所有頁，每個 session 各呼叫一次 `get_session`；執行上面步驟 2、4、5；不改其他檔案、不開新 session；有任何一步失敗就告訴使用者是哪一步，不要補造數字。金鑰可以寫在排程內容裡，那裡只有使用者看得到。
+4. 告訴使用者排程名稱和下次執行時間。
+
 ## 沒有紀錄檔的工具
 
 只有在你看得到官方用量頁或 API 的實際數字時才用。看不到就回報「查不到」：
@@ -69,7 +78,7 @@ python3 tools/collect.py manual --key <金鑰> --repo 擁有者/repo名稱 --age
 
 | 欄位 | 內容 |
 |---|---|
-| `date` | 台北時間的日期 |
+| `date` | 台北時間的日期；`claude-code-cloud` 的一天算到隔天早上 6 點 |
 | `project` | `X` 開頭的編號，由對應金鑰算出；沒有金鑰無法知道是哪個專案 |
 | `agent` | `codex-local`、`codex-cloud`、`claude-code-local`、`claude-code-cloud`、`cursor`、`gemini`、`copilot`、`other` |
 | `kind` | `daily` 是當天的量；`cumulative` 是到當天為止的累計 |
