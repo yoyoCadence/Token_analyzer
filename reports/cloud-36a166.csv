@@ -1,0 +1,6 @@
+date,project,agent,kind,input_tokens,output_tokens,cache_write_tokens,cache_read_tokens,cost_usd,cost_basis,sessions
+2026-12-31,X563e205378,claude-code-cloud,cumulative,108984,145521,519742,6397426,8.2693,list_price,1
+2026-12-31,Xb8bbc82906,claude-code-cloud,cumulative,394510,14536809,98605097,5546399419,2057.3986,list_price,1
+2026-12-31,Xbafa511a44,claude-code-cloud,cumulative,7492,586463,2682373,133214649,59.8524,list_price,2
+2026-12-31,Xca5b5cc163,claude-code-cloud,cumulative,1696961,17503972,76095473,2694599662,1500.7728,list_price,4
+2026-12-31,Xeec4012710,claude-code-cloud,cumulative,769010,5062086,22260324,696313937,416.5741,list_price,1
