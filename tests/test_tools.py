@@ -55,6 +55,9 @@ class Collect(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = self.tmp.name
+        self.prices = {"m": {"input_cost_per_token": 0.01, "output_cost_per_token": 0.1, "cache_creation_input_token_cost": 0.02,
+                             "cache_creation_input_token_cost_above_1hr": 0.04, "cache_read_input_token_cost": 0.001,
+                             "provider_specific_entry": {"fast": 2}}}
         self.addCleanup(self.tmp.cleanup)
         self.app = self.dir + "/w/app"
         os.makedirs(self.app + "/src")
@@ -63,9 +66,10 @@ class Collect(unittest.TestCase):
 
     def run_collect(self, *args, cloud="", name="test-box"):
         env = {"CLAUDE_CODE_REMOTE": cloud, "CLAUDE_CODE_ACCOUNT_UUID": "someone"}
-        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()) as screen:
-            collect.main([*args, "--key", KEY, "--reporter", name, "--out", self.dir + "/out",
-                          "--claude-logs", self.dir + "/claude", "--codex-logs", self.dir + "/codex"])
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()) as screen, \
+                mock.patch.object(collect, "price_list", return_value=self.prices):
+            collect.main([*args[:1 if args[:1] == ("manual",) else 0], "--key", KEY, "--reporter", name, "--out", self.dir + "/out",
+                          "--claude-logs", self.dir + "/claude", "--codex-logs", self.dir + "/codex", *args[1 if args[:1] == ("manual",) else 0:]])
         self.screen = screen.getvalue()
         with open(f"{self.dir}/out/{name}.csv") as fh:
             self.assertNotIn("secret", fh.read().lower())
@@ -82,7 +86,7 @@ class Collect(unittest.TestCase):
         rows = {r["project"]: r for r in self.run_collect()}
         self.assertEqual(set(rows), {c.repo_id(KEY, "me/secret-app"), c.repo_id(KEY, c.NO_REPO)})
         row = rows[c.repo_id(KEY, "me/secret-app")]
-        self.assertEqual((row["date"], row["input_tokens"], row["output_tokens"]), ("2026-01-02", "20", "57"))
+        self.assertEqual((row["date"], row["input_tokens"], row["output_tokens"]), ("2026-01-01", "20", "57"))
         self.assertIn("/gone/other: 1,009 tokens", self.screen)
         self.assertIn("me/secret-app: 77 tokens", self.screen)
 
@@ -97,7 +101,61 @@ class Collect(unittest.TestCase):
         write_lines(log, [assistant("1", 5, cwd=self.app), assistant("2", 6, cwd=self.app)])
         self.run_collect()
         write_lines(log, [assistant("2", 6, cwd=self.app), assistant("3", 1, cwd=self.app, when="2026-01-03T17:00:00Z")])
-        self.assertEqual([(r["date"], r["output_tokens"]) for r in self.run_collect()], [("2026-01-02", "11"), ("2026-01-04", "1")])
+        self.assertEqual([(r["date"], r["output_tokens"]) for r in self.run_collect()], [("2026-01-01", "11"), ("2026-01-03", "1")])
+
+    def test_claude_logs_get_a_list_price_and_leave_cloud_messages_out(self):
+        cache = {"cache_creation_input_tokens": 100, "cache_creation": {"ephemeral_1h_input_tokens": 40}, "cache_read_input_tokens": 1000}
+        write_lines(self.dir + "/claude/a/x.jsonl", [
+            assistant("1", 1, cwd=self.app, **cache), assistant("2", 1, cwd=self.app, speed="fast"),
+            {**assistant("3", 500, cwd=self.app), "entrypoint": "remote"}])
+        row = self.run_collect()[0]  # 0.1 + 0.1 + 60 * 0.02 + 40 * 0.04 + 1000 * 0.001, then 2 * 0.2
+        self.assertEqual((row["cost_usd"], row["cost_basis"], row["output_tokens"]), ("4.4000", "list_price", "2"))
+        self.assertIn("Left out 1 messages of cloud sessions", self.screen)
+        self.prices = {}  # the list could not be read: the known cost stays
+        self.assertEqual(self.run_collect()[0]["cost_usd"], "4.4000")
+        new = assistant("4", 1, cwd=self.app)
+        new["message"]["model"] = "unheard-of"
+        write_lines(self.dir + "/claude/a/y.jsonl", [new])
+        self.prices = {"m": {}, "other": {}}
+        row = self.run_collect()[0]
+        self.assertEqual((row["cost_usd"], row["cost_basis"], row["output_tokens"]), ("", "none", "3"))
+        self.assertIn("no cost: m, unheard-of", self.screen)
+
+    def test_a_scheduled_run_pushes_only_its_own_report(self):
+        def git(where, *args):
+            return subprocess.run(["git", "-C", where, "-c", "user.name=Real Name", "-c", "user.email=me@real.example", *args],
+                                  check=True, capture_output=True, text=True).stdout
+        hub, pc, other = self.dir + "/hub.git", self.dir + "/pc", self.dir + "/other"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", hub], check=True)
+        for folder in (pc, other):
+            subprocess.run(["git", "clone", "-q", hub, folder], check=True, capture_output=True)
+            git(folder, "checkout", "-q", "-B", "main")
+            if folder == pc:
+                write_lines(pc + "/reports/.gitkeep", [])
+                git(pc, "add", "."), git(pc, "commit", "-qm", "start"), git(pc, "push", "-q", "origin", "main")
+        git(other, "pull", "-q", "origin", "main")
+        write_lines(other + "/reports/cloud-1.csv", [])
+        git(other, "add", "."), git(other, "commit", "-qm", "report"), git(other, "push", "-q", "origin", "main")
+        write_lines(self.dir + "/claude/a/x.jsonl", [assistant("1", 5, cwd=self.app)])
+        write_lines(pc + "/notes.txt", [])
+        self.dir, home = pc, self.dir
+        run = lambda: self.run_collect("--push", "--out", pc + "/reports", "--claude-logs", home + "/claude")  # noqa: E731
+        with mock.patch.object(collect, "ROOT", pc):
+            os.makedirs(pc + "/out")
+            os.symlink(pc + "/reports/test-box.csv", pc + "/out/test-box.csv")
+            run()
+            self.assertIn("Pushed.", self.screen)
+            run()
+            self.assertIn("Nothing new", self.screen)
+            self.assertEqual(git(hub, "ls-tree", "-r", "--name-only", "main").split(), ["reports/.gitkeep", "reports/cloud-1.csv", "reports/test-box.csv"])
+            self.assertEqual(git(hub, "log", "-1", "--format=%an %ae %cn %ce", "main").strip(), "usage report report@localhost usage report report@localhost")
+            git(pc, "add", "notes.txt"), git(pc, "commit", "-qm", "mine")
+            write_lines(home + "/claude/a/y.jsonl", [assistant("2", 5, cwd=self.app)])
+            with self.assertRaisesRegex(SystemExit, "other commits"):
+                run()
+            git(pc, "checkout", "-q", "-b", "side")
+            with self.assertRaisesRegex(SystemExit, "only on the branch main"):
+                run()
 
     def test_the_same_log_is_not_reported_under_two_names(self):
         write_lines(self.dir + "/claude/a/x.jsonl", [assistant("1", 5, cwd=self.app)])
@@ -260,6 +318,33 @@ class Snapshot(unittest.TestCase):
         self.assertEqual([x for x in days["B-P02"] if not x[2] and x[1]], [("07", 1, 0)])  # the dip on the 6th is not a refund
         self.assertEqual(days["B-P03"][-1], ("07", 2, 0))  # first seen on the 7th, so all of it is new
 
+    def test_logs_of_a_computer_count_to_this_account_day_by_day(self):
+        state = self.state()
+        state["report_key"] = KEY
+        state["projects"] = {"P01": {"repo": "me/app"}, "P02": {"repo": c.NO_REPO}}
+
+        def row(date, repo, cost, agent="claude-code-local"):
+            return {"date": date, "project": c.repo_id(KEY, repo), "agent": agent, "kind": "daily", **dict.fromkeys(c.TOKENS, 10),
+                    "cost_usd": cost, "cost_basis": "list_price" if cost else "none", "sessions": 1}
+
+        def commit(day, w="claude_unlinked", s=""):
+            return {"p": "P01", "s": s, "w": w, "d": day + "T12:00:00+08:00", "t": "add login", "e": 0}
+        work = [commit("2026-01-02"), commit("2026-01-03"), commit("2026-01-05", "measured", "L-P01"), commit("2026-01-05", "unsigned"), commit("2026-01-06")]
+        with tempfile.TemporaryDirectory() as root:
+            os.mkdir(root + "/reports")
+            c.write_csv(root + "/reports/pc-aaa111.csv", c.REPORT_FIELDS, [row("2026-01-03", "me/app", 2), row("2026-01-05", "me/app", 3),
+                        row("2026-01-04", "me/unknown", 4), row("2026-01-04", "me/app", ""), row("2026-01-04", "me/app", "", "codex-local")])
+            c.write_csv(root + "/reports/pc-bbb222.csv", c.REPORT_FIELDS, [row("2026-01-05", "me/app", 1), row("2026-01-06", "me/app", 50)])
+            full = snapshot.with_computers(snapshot.with_accounts(state, work, "2026-01-05T21:17:00Z", root), work, "2026-01-05T21:17:00Z", root)
+        self.assertEqual(full["computers"], [{"reporter": "pc-aaa111", "first": "2026-01-03", "last": "2026-01-05"},
+                                             {"reporter": "pc-bbb222", "first": "2026-01-05", "last": "2026-01-05"}])
+        self.assertEqual([(x["s"], x["w"]) for x in work], [("", "claude_unlinked"), ("L-P01", "measured"), ("L-P01", "measured"), ("", "unsigned"), ("", "claude_unlinked")])
+        snapshot.spread_cost(full, work)
+        self.assertAlmostEqual(sum(x["e"] for x in work), 6, 3)
+        self.assertEqual([(r["date"][-2:], r["s"], r["usd"], "est" in r) for r in snapshot.day_series(full, work)],
+                         [("03", "L-P01", 2, False), ("04", "L-P02", 4, False), ("05", "L-P01", 4, False)])
+        self.assertEqual(state["sessions"], {})
+
     def test_a_new_coordinator_is_found_and_filed_under_automation(self):
         now = c.parse_time("2026-01-03T00:00:00Z")
         chat = session("session_c", 1, origin="claude-in-hearth", session_context={"model": "m"})
@@ -339,7 +424,7 @@ class Snapshot(unittest.TestCase):
         sid = "session_01AbCdEfGhIjKlMn"
         state = {"report_key": KEY, "sessions": {sid: {"title": "My private chat"}},
                  "projects": {"P01": {"repo": "me/secret-app", "label": "Secret-App"}}}
-        data = {"at": "t", "report_key": KEY, "home": "https://x", "stale_repos": [], "runs": [], "reports": [], "accounts": [],
+        data = {"at": "t", "report_key": KEY, "home": "https://x", "stale_repos": [], "runs": [], "reports": [], "accounts": [], "computers": [],
                 "daily": [{"date": "2026-01-01", "p": "P01", "s": "S001", "u": [1, 2, 3, 4], "usd": 1}],
                 "series": [{"date": "2026-01-01", "p": "P01", "s": "S001", "u": [1, 2, 3, 4], "usd": 1, "est": 1, "title": "x"}],
                 "projects": [{"code": "P01", "label": "Secret-App", "repo": "me/secret-app"},
@@ -375,6 +460,10 @@ class Snapshot(unittest.TestCase):
         data["series"].append({"date": "2026-01-04", "p": "P01", "s": "B-P01", "usd": 6})
         full = snapshot.widget_data({**data, "accounts": [{"a": "B", "last": "2026-01-04"}]})
         self.assertEqual((full["usd"], full["usual"], full["items"][0]["name"], full["items"][0]["link"]), (13, 7, "另一個帳號 3 個對話", ""))
+        data["sessions"].append({**s("L-P01", 5), "kind": "computer", "title": ""})
+        data["series"].append({"date": "2026-01-04", "p": "P01", "s": "L-P01", "usd": 90})
+        full = snapshot.widget_data({**data, "accounts": [{"a": "B", "last": "2026-01-04"}], "computers": [{"last": "2026-01-04"}]})
+        self.assertEqual((full["usd"], full["items"][0]["name"], full["items"][0]["link"]), (103, "電腦上的對話", ""))
 
     def test_commit_details_drop_attribution_and_name_the_folders(self):
         with tempfile.TemporaryDirectory() as folder:
