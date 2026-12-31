@@ -312,7 +312,12 @@ def spread_cost(state, commits):
 
 # ---------- other accounts ----------
 
-ACCOUNT_CODE = re.compile(r"^[B-Z]-P\d+$")
+ACCOUNT_CODE = re.compile(r"^[B-H]-P\d+$")
+COMPUTER = "L-"
+
+
+def no_repo(state):
+    return next((k for k, v in state["projects"].items() if v["repo"] == c.NO_REPO), None)
 
 
 def with_accounts(state, commits, at, root=ROOT):
@@ -323,7 +328,7 @@ def with_accounts(state, commits, at, root=ROOT):
     for x in commits:
         if ACCOUNT_CODE.match(x["s"]):  # commits kept from an earlier run
             x.update(s="", w="claude_elsewhere")
-    reports, none = collections.defaultdict(list), next((k for k, v in state["projects"].items() if v["repo"] == c.NO_REPO), None)
+    reports, none = collections.defaultdict(list), no_repo(state)
     for row in agent_reports(state, root):
         if (row["agent"], row["kind"]) == ("claude-code-cloud", "cumulative") and row["date"] <= c.closes(at):
             reports[row["reporter"]].append(row)
@@ -353,6 +358,40 @@ def with_accounts(state, commits, at, root=ROOT):
                               "created": since, "updated": rows[-1][0],
                               "a": letter, "n": max(v[5] for v in by_date.values()), "runs": [{"at": r[0]} for r in rows]}
     return {**state, "sessions": {**state["sessions"], **sessions}, "history": {**state["history"], **history}, "accounts": accounts}
+
+
+def with_computers(state, commits, at, root=ROOT):
+    """The state plus the Claude Code logs on the user's computers, which the user said belong
+    to this account. There is one entry per project, with a code such as L-P07, and every day
+    is measured. A row without a cost stays out. In the days that the logs cover, commits that
+    Claude signed without a session link are taken as this work."""
+    for x in commits:
+        if x["s"].startswith(COMPUTER):
+            x.update(s="", w="claude_unlinked")
+    days, seen, none = collections.defaultdict(lambda: collections.defaultdict(lambda: [0, 0, 0, 0, 0.0])), collections.defaultdict(set), no_repo(state)
+    for r in agent_reports(state, root):
+        code = r["project"] if r["project"] in state["projects"] else none
+        if (r["agent"], r["kind"]) == ("claude-code-local", "daily") and r["cost_usd"] and r["date"] <= c.closes(at) and code:
+            seen[r["reporter"]].add(r["date"])
+            for i, value in enumerate([*(int(r[t]) for t in c.TOKENS), float(r["cost_usd"])]):
+                days[code][r["date"]][i] += value
+    sessions, history = {}, {}
+    if days:
+        first, last = min(map(min, seen.values())), max(map(max, seen.values()))
+        eve = (datetime.fromisoformat(first) - timedelta(days=1)).strftime("%Y-%m-%d")
+        runs = [{"at": f"{d}T12:00:00Z"} for d in days_between(eve, last)]
+    for project, by_date in days.items():
+        code, rows, start = COMPUTER + project, [], min(by_date)
+        for d in sorted(by_date):
+            rows.append([f"{d}T12:00:00Z", *(a + b for a, b in zip(by_date[d], rows[-1][1:] if rows else [0] * 5))])
+        for x in commits:
+            if x["w"] == "claude_unlinked" and x["p"] == project and start <= c.closes(x["d"]) <= last:
+                x.update(s=code, w="measured")
+        history[code] = rows
+        sessions[code] = {"code": code, "project": project, "title": "", "kind": "computer", "status": "measured", "model": "",
+                          "created": start + "T06:00:00+08:00", "updated": rows[-1][0], "runs": runs}
+    return {**state, "sessions": {**state["sessions"], **sessions}, "history": {**state["history"], **history},
+            "computers": [{"reporter": n, "first": min(d), "last": max(d)} for n, d in sorted(seen.items())]}
 
 
 # ---------- outputs ----------
@@ -496,7 +535,7 @@ def site_data(state, commits):
     return {"projects": [{"code": k, "label": v["label"], "repo": v["repo"], "host": v.get("host", "github.com")} for k, v in state["projects"].items()],
             "sessions": sessions, "daily": daily_deltas(state), "series": day_series(state, commits), "runs": state["runs"][-60:],
             "reports": agent_reports(state), "report_key": state.get("report_key", ""),
-            "home": state.get("home", ""), "accounts": state.get("accounts", []), "stale_repos": state.get("stale_repos", [])}
+            "home": state.get("home", ""), "accounts": state.get("accounts", []), "computers": state.get("computers", []), "stale_repos": state.get("stale_repos", [])}
 
 
 def build_site(state, folder, repos, at):
@@ -510,7 +549,7 @@ def build_site(state, folder, repos, at):
     state["stale_repos"] = [k for k, v in state["projects"].items() if not v["repo"].startswith("@") and v.get("host", "github.com") == "github.com" and k not in fresh]
     # A commit made after the snapshot was not paid for by the cost that the snapshot read.
     flat = [x for items in commits.values() for x in items if c.parse_time(x["d"]) <= c.parse_time(at)]
-    full = with_accounts(state, flat, at)
+    full = with_computers(with_accounts(state, flat, at), flat, at)
     spread_cost(full, flat)
     flat.sort(key=lambda x: (x["p"], x["d"]))
     # Commit messages are long, so they stand in a file of their own that the page loads on demand.
@@ -546,7 +585,7 @@ SHARED = {"daily": ("date", "from", "p", "s", "u", "usd"),
           "runs": ("at", "listed", "changed", "missing", "more_pages", "anomalies"),
           "reports": ("reporter", "project", "agent", "kind", "date", "input_tokens", "output_tokens",
                       "cache_write_tokens", "cache_read_tokens", "cost_usd"),
-          "accounts": ("a", "reporter", "first", "last"),
+          "accounts": ("a", "reporter", "first", "last"), "computers": ("reporter", "first", "last"),
           "sessions": ("code", "p", "kind", "commits", "u", "parts", "a", "n")}
 
 
@@ -570,10 +609,11 @@ def shared_copy(state, data, commits):
 def widget_data(data):
     """The latest day for the phone: its cost, the usual day, where it went, and the last 7 days.
     The usual day is the average of the 30 days before it. A day that is estimated is marked even.
-    An account that has not reported the latest day is left out of the days, or that day would
-    look cheap beside the others. The total has every account."""
+    An account or computer that has not reported the latest day is left out of the days, or that
+    day would look cheap beside the others. The total has all of them."""
     cost, est = collections.Counter(), collections.Counter()
     ends = {a["a"]: a["last"] for a in data.get("accounts", [])}
+    ends["L"] = max((x["last"] for x in data.get("computers", [])), default="")
     last = max((r["date"] for r in data["series"] if "-" not in r["s"]), default="")
     series = [r for r in data["series"] if "-" not in r["s"] or ends[r["s"][0]] >= last]
     for row in series:
@@ -594,8 +634,8 @@ def widget_data(data):
             by[row["s"]] += row["usd"]
     for code, usd in by.most_common(8):
         s = known[code]
-        out["items"].append({"name": f"另一個帳號 {s['n']} 個對話" if s["kind"] == "account" else re.sub(r"^[^\w(「『]+|\s*\([^()]*\)$", "", s["title"])[:40], "project": names[s["p"]][:40], "usd": round(usd, 2),
-                             "link": "" if s["kind"] in ("local", "account") else "https://claude.ai/code/" + s["id"]})
+        out["items"].append({"name": f"另一個帳號 {s['n']} 個對話" if s["kind"] == "account" else "電腦上的對話" if s["kind"] == "computer" else re.sub(r"^[^\w(「『]+|\s*\([^()]*\)$", "", s["title"])[:40], "project": names[s["p"]][:40], "usd": round(usd, 2),
+                             "link": "" if s["kind"] in ("local", "account", "computer") else "https://claude.ai/code/" + s["id"]})
     return out
 
 

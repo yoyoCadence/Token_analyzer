@@ -4,6 +4,8 @@
   collect.py --key KEY                       every log on this computer (Codex and Claude Code), or,
                                              in a Claude Code cloud session, the get_session results
   collect.py --key KEY --map PATH=owner/repo when a folder was moved or deleted (repeatable)
+  collect.py --key KEY --push                for a schedule on this computer: get the latest version
+                                             first, then commit and push the one file it wrote
   collect.py manual --key KEY --repo owner/repo --agent cursor --date 2026-01-31 \
              --input 1000 --output 200 [--cache-read N] [--cache-write N] [--cost 1.23 --cost-basis billed]
 
@@ -19,9 +21,11 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -29,6 +33,7 @@ import common as c  # noqa: E402
 import validate  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PRICES = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 
 
 # ---------- which project ----------
@@ -74,10 +79,38 @@ class Repos:
 
 # ---------- logs ----------
 
-def collect_claude(files, repos):
+def price_list():
+    """A public list of API prices. It is only read: nothing about this computer is sent."""
+    try:
+        with urllib.request.urlopen(PRICES, timeout=30) as reply:
+            return json.load(reply)
+    except (OSError, ValueError):
+        print("The price list could not be read, so this report has tokens but no cost. Run again later.")
+        return {}
+
+
+def list_cost(prices, model, usage):
+    """The API list price of one message, or None when the list does not have its model."""
+    price = prices.get(model) or prices.get(re.sub(r"-\d{8}$", "", model or ""))
+    number = lambda name: usage.get(name) or 0  # noqa: E731
+    long = (usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0
+    try:
+        cost = (number("input_tokens") * price["input_cost_per_token"] + number("output_tokens") * price["output_cost_per_token"]
+                + (number("cache_creation_input_tokens") - long) * price["cache_creation_input_token_cost"]
+                + (long * price["cache_creation_input_token_cost_above_1hr"] if long else 0)
+                + number("cache_read_input_tokens") * price["cache_read_input_token_cost"])
+        for option in (usage.get("speed"), usage.get("inference_geo")):  # fast mode and a fixed region cost more
+            cost *= (price.get("provider_specific_entry") or {}).get(option, 1)
+        return float(cost)
+    except (KeyError, TypeError):
+        return None
+
+
+def collect_claude(files, repos, prices):
     """Local Claude Code logs. One message can span several lines that repeat its usage,
-    so usage is keyed by message id and request id, and the largest output is kept."""
-    messages = {}
+    so usage is keyed by message id and request id, and the largest output is kept. A cloud
+    session that was continued here brings its old messages along: the cloud counts those."""
+    messages, cloud, unpriced = {}, set(), set()
     for path in files:
         with open(path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -92,9 +125,22 @@ def collect_claude(files, repos):
                 values = [usage.get("input_tokens") or 0, usage.get("output_tokens") or 0,
                           usage.get("cache_creation_input_tokens") or 0, usage.get("cache_read_input_tokens") or 0]
                 key = (message.get("id"), row.get("requestId"))
-                if key not in messages or values[1] >= messages[key][2][1]:
-                    messages[key] = (c.local_date(row["timestamp"]), row.get("cwd"), values, row.get("sessionId"))
-    return aggregate((day, repos.label(cwd, None, sum(values)), values, sid) for day, cwd, values, sid in messages.values())
+                if row.get("entrypoint") == "remote":
+                    cloud.add(key)
+                elif key not in messages or values[1] >= messages[key][2][1]:
+                    messages[key] = (c.closes(row["timestamp"]), row.get("cwd"), values, row.get("sessionId"), message.get("model"), usage)
+    items, costs = [], {}
+    for day, cwd, values, sid, model, usage in messages.values():
+        items.append((day, repos.label(cwd, None, sum(values)), values, sid))
+        key, cost = (day, items[-1][1].lower()), list_cost(prices, model, usage)
+        costs[key] = None if cost is None or costs.get(key, 0) is None else costs.get(key, 0) + cost
+        if cost is None:
+            unpriced.add(model or "(no model recorded)")
+    if cloud:
+        print(f"\nLeft out {len(cloud):,} messages of cloud sessions that were continued here.")
+    if prices and unpriced:
+        print(f"\nNot in the price list, so their days have no cost: {', '.join(sorted(unpriced))}")
+    return aggregate(items), costs
 
 
 @contextlib.contextmanager
@@ -168,7 +214,7 @@ def collect_codex(files, repos):
                         inside = tidy(cwd) == tidy(home) or tidy(cwd).startswith(tidy(home) + "/")
                         values = [max(0, step[0] - step[1] - step[2]), step[3], step[2], step[1]]
                         label = repos.label(cwd, recorded if inside else None, sum(values))
-                        items.append((c.local_date(row["timestamp"]), label, values, session or path))
+                        items.append((c.closes(row["timestamp"]), label, values, session or path))
     return aggregate(items)
 
 
@@ -215,13 +261,14 @@ def report_rows(key, sums, agent, kind="daily", cost=None):
 
 def merge(old, new):
     """A day is replaced as a whole, so a folder that is mapped later leaves its old row behind.
-    Tools delete old logs, so a day that now shows less than before keeps what it had."""
+    Tools delete old logs, so a day that now shows less than before keeps what it had. So does
+    a day that had its cost and now lacks it, because the price list could not be read."""
     def days(rows):
         out = collections.defaultdict(list)
         for row in rows:
             out[row["date"], row["agent"], row["kind"]].append(row)
         return out
-    size = lambda rows: sum(int(r[t]) for r in rows for t in c.TOKENS)  # noqa: E731
+    size = lambda rows: (sum(int(r[t]) for r in rows for t in c.TOKENS), sum(r["cost_usd"] != "" for r in rows))  # noqa: E731
     before, after = days(old), days(new)
     for key, rows in after.items():
         if size(rows) >= size(before.get(key, [])):
@@ -237,6 +284,37 @@ def same_elsewhere(out, own, rows):
         if os.path.abspath(path) != os.path.abspath(own) and mine & {mark(r) for r in c.read_csv(path)}:
             return os.path.basename(path)[:-4]
     return None
+
+
+def git(*args):
+    """Neutral name and address, because the repository is public. It never waits for an answer."""
+    return subprocess.run(["git", "-C", ROOT, "-c", "user.name=usage report", "-c", "user.email=report@localhost",
+                           "-c", "commit.gpgsign=false", *args], capture_output=True, text=True, errors="replace",
+                          env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+
+
+def update():
+    if git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip() != "main":
+        sys.exit("--push works only on the branch main. Nothing was written.")
+    done = git("pull", "--rebase", "--autostash", "origin", "main")
+    if done.returncode:
+        sys.exit("The latest version could not be read. Nothing was written.\n" + done.stderr.strip())
+
+
+def push(path):
+    git("add", "--", path)
+    git("commit", "-m", "report: usage update", "--", path)
+    changed = git("diff", "--name-only", "origin/main..HEAD").stdout.split()
+    if not changed:  # an earlier report that could not be pushed counts as new
+        return print("Nothing new since the last report.")
+    if any(not name.startswith("reports/") for name in changed):
+        sys.exit("This folder has other commits that are not on GitHub, so nothing was pushed.")
+    for _ in range(3):
+        done = git("push", "origin", "HEAD:main")
+        if not done.returncode:
+            return print("Pushed.")
+        git("pull", "--rebase", "--autostash", "origin", "main")  # another agent reported first
+    sys.exit("The report was written but could not be pushed.\n" + done.stderr.strip())
 
 
 def machine_name(key, cloud):
@@ -263,6 +341,7 @@ def main(argv=None):
     parser.add_argument("source", nargs="?", choices=["auto", "manual"], default="auto")
     parser.add_argument("--key", required=True, help="the project key that the user gave you")
     parser.add_argument("--map", action="append", default=[], metavar="PATH=owner/repo")
+    parser.add_argument("--push", action="store_true", help="commit and push the report, for a schedule on this computer")
     parser.add_argument("--reporter", help="only to override the automatic file name")
     parser.add_argument("--repo", help="manual: the project's owner/repo")
     parser.add_argument("--agent", choices=sorted(c.REPORT_AGENTS))
@@ -284,6 +363,10 @@ def main(argv=None):
     if any(not p or not c.repo_path(r) for p, r in mapped):
         parser.error("--map must look like /old/folder=owner/repo")
 
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")  # a folder name must not stop a run on an old console
+    if args.push:
+        update()
     cloud = bool(os.environ.get("CLAUDE_CODE_REMOTE")) and args.source == "auto"
     repos, rows = Repos([(p, c.repo_path(r)) for p, r in mapped]), []
     if args.source == "manual":
@@ -303,11 +386,12 @@ def main(argv=None):
         codex = codex_files(os.path.expanduser(args.codex_logs or os.environ.get("CODEX_HOME") or "~/.codex"))
         claude = c.transcript_files(args.claude_logs or (os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects")
                                                          if os.environ.get("CLAUDE_CONFIG_DIR") else None))
-        for title, agent, files, read in (("Codex", "codex-local", codex, collect_codex),
-                                          ("Claude Code", "claude-code-local", claude, collect_claude)):
-            sums = read(files, repos)
-            show(sums, f"{title} on this computer ({len(files)} log files):")
-            rows += report_rows(args.key, sums, agent)
+        sums = collect_codex(codex, repos)
+        show(sums, f"Codex on this computer ({len(codex)} log files):")
+        rows += report_rows(args.key, sums, "codex-local")
+        sums, costs = collect_claude(claude, repos, price_list() if claude else {})
+        show(sums, f"Claude Code on this computer ({len(claude)} log files):")
+        rows += report_rows(args.key, sums, "claude-code-local", cost=costs)
     if not rows:
         sys.exit("No usage was found, so nothing was written. Tell the user that this tool keeps no readable record here."
                  + (" In a cloud session, call list_sessions and then get_session for every session first." if cloud else ""))
@@ -331,6 +415,8 @@ def main(argv=None):
         for folder, tokens in repos.unknown.most_common(20):
             print(f"  {folder}: {tokens:,} tokens")
     print(f"\nWrote reports/{name}.csv. The names and folders above are for the user only: do not put them in a file or a commit.")
+    if args.push:
+        push(path)
 
 
 if __name__ == "__main__":
